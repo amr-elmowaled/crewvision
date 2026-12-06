@@ -171,8 +171,17 @@ class StatusPill(QPushButton):
         else:
             bg, fg, border = Colors.AMBER_LIGHT, Colors.AMBER_TEXT, Colors.AMBER_BORDER
         self.setStyleSheet(
-            f"QPushButton {{ background-color: {bg}; color: {fg}; border: 1px solid {border}; "
-            "border-radius: 14px; padding: 5px 13px; font-size: 12px; font-weight: 600; }}"
+            f"""
+            QPushButton {{
+                background-color: {bg};
+                color: {fg};
+                border: 1px solid {border};
+                border-radius: 14px;
+                padding: 5px 13px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            """
         )
 
 

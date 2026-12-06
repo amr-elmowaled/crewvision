@@ -37,16 +37,37 @@ class _NavButton(QPushButton):
         self.setIcon(make_vector_icon(self._icon_name, icon_color, size=18))
         if active:
             self.setStyleSheet(
-                f"QPushButton {{ text-align: left; padding: 9px 14px; border-radius: 10px; "
-                f"background-color: {Colors.TEAL_LIGHT}; color: {Colors.TEAL_TEXT}; "
-                "font-size: 13px; font-weight: 600; border: none; }}"
+                f"""
+                QPushButton {{
+                    text-align: left;
+                    padding: 9px 14px;
+                    border-radius: 10px;
+                    background-color: {Colors.TEAL_LIGHT};
+                    color: {Colors.TEAL_TEXT};
+                    font-size: 13px;
+                    font-weight: 600;
+                    border: none;
+                }}
+                """
             )
         else:
             self.setStyleSheet(
-                f"QPushButton {{ text-align: left; padding: 9px 14px; border-radius: 10px; "
-                f"background-color: transparent; color: {Colors.TEXT_SECONDARY}; "
-                "font-size: 13px; font-weight: 500; border: none; }}"
-                f"QPushButton:hover {{ background-color: {Colors.BG_CANVAS}; color: {Colors.TEXT_PRIMARY}; }}"
+                f"""
+                QPushButton {{
+                    text-align: left;
+                    padding: 9px 14px;
+                    border-radius: 10px;
+                    background-color: transparent;
+                    color: {Colors.TEXT_SECONDARY};
+                    font-size: 13px;
+                    font-weight: 500;
+                    border: none;
+                }}
+                QPushButton:hover {{
+                    background-color: {Colors.BG_CANVAS};
+                    color: {Colors.TEXT_PRIMARY};
+                }}
+                """
             )
 
 
