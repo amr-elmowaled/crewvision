@@ -2,9 +2,22 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import QWidget
+
+
+def ensure_app_fonts() -> None:
+    """Register Windows Segoe UI font files when running on fontless QPA plugins like offscreen."""
+    if "Segoe UI" in QFontDatabase.families():
+        return
+    fonts_dir = Path(r"C:\Windows\Fonts")
+    for filename in ("segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf", "seguisb.ttf"):
+        candidate = fonts_dir / filename
+        if candidate.exists():
+            QFontDatabase.addApplicationFont(str(candidate))
 
 
 class Colors:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from PyQt6.QtWidgets import QHBoxLayout, QMainWindow, QStackedWidget, QWidget
 
+from ui.pages.overview_page import OverviewPage
 from ui.pages.placeholder_page import PlaceholderPage
 from ui.theme import APP_STYLESHEET
 from ui.widgets.sidebar import SidebarWidget
@@ -42,13 +43,11 @@ class CrewVisionMainWindow(QMainWindow):
         self.navigate_to("overview")
 
     def _init_default_pages(self) -> None:
+        overview_page = OverviewPage()
+        overview_page.navigate_requested.connect(self.navigate_to)
+
         defaults = {
-            "overview": PlaceholderPage(
-                "Restaurant Overview",
-                "Real-time floor map, alerts, and camera health",
-                "Ahmed Belal",
-                "overview",
-            ),
+            "overview": overview_page,
             "live_view": PlaceholderPage(
                 "Live View",
                 "Real-time RTSP camera stream and detection overlays",

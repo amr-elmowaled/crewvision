@@ -5,6 +5,7 @@ from __future__ import annotations
 from PyQt6.QtCore import QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QCursor, QPainter
 from PyQt6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -77,11 +78,11 @@ class KpiCard(CardFrame):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(92)
+        self.setMinimumHeight(82)
 
         root = QHBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(14)
+        root.setContentsMargins(15, 11, 15, 11)
+        root.setSpacing(12)
 
         self._badge = IconBadge(icon_name, icon_fg, icon_bg, size=42)
         root.addWidget(self._badge, alignment=Qt.AlignmentFlag.AlignTop)
@@ -225,3 +226,23 @@ class AlertRowButton(QFrame):
         if event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
         super().mouseReleaseEvent(event)
+
+
+class CleanComboBox(QComboBox):
+    """QComboBox painting a crisp vector down-chevron regardless of QPA theme."""
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx = self.width() - 14.0
+        cy = self.height() / 2.0 - 1.5
+        from PyQt6.QtCore import QPointF
+        from PyQt6.QtGui import QPen
+
+        painter.setPen(
+            QPen(QColor(Colors.TEXT_MUTED), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        )
+        painter.drawLine(QPointF(cx - 4.0, cy), QPointF(cx, cy + 4.0))
+        painter.drawLine(QPointF(cx, cy + 4.0), QPointF(cx + 4.0, cy))
+        painter.end()

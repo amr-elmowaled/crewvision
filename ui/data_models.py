@@ -209,10 +209,10 @@ class SampleDataProvider:
         staff_markers = [
             StaffFloorMarker("ST-001", "Ahmed Hassan", "AM", "Waiter", 0.21, 0.34),
             StaffFloorMarker("ST-002", "Jana Samir", "JS", "Waiter", 0.56, 0.34),
-            StaffFloorMarker("ST-003", "Mostafa Tarek", "MT", "Waiter", 0.32, 0.59),
-            StaffFloorMarker("ST-004", "Eman Lotfy", "EL", "Waiter", 0.56, 0.59),
-            StaffFloorMarker("ST-005", "Ramy Diab", "RD", "Host", 0.42, 0.83),
-            StaffFloorMarker("ST-006", "Karim Adel", "KP", "Waiter", 0.68, 0.79),
+            StaffFloorMarker("ST-003", "Mostafa Tarek", "MT", "Waiter", 0.32, 0.56),
+            StaffFloorMarker("ST-004", "Eman Lotfy", "EL", "Waiter", 0.56, 0.56),
+            StaffFloorMarker("ST-005", "Ramy Diab", "RD", "Host", 0.49, 0.84),
+            StaffFloorMarker("ST-006", "Karim Adel", "KP", "Waiter", 0.83, 0.78),
         ]
 
         return OverviewSnapshot(
