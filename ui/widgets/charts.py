@@ -53,7 +53,8 @@ class SmoothAreaChartWidget(QWidget):
         self._node_positions: list[QPointF] = []
 
         self.setMouseTracking(True)
-        self.setMinimumHeight(162)
+        self.setMinimumWidth(0)
+        self.setMinimumHeight(155)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_data(
@@ -256,7 +257,8 @@ class VerticalBarChartWidget(QWidget):
         self._hover_index: int | None = None
 
         self.setMouseTracking(True)
-        self.setMinimumHeight(162)
+        self.setMinimumWidth(0)
+        self.setMinimumHeight(155)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_data(self, points: list[TimeSeriesPoint], max_value: float | None = None) -> None:
@@ -377,7 +379,8 @@ class HorizontalBarChartWidget(QWidget):
         self._hover_index: int | None = None
 
         self.setMouseTracking(True)
-        self.setMinimumHeight(175)
+        self.setMinimumWidth(0)
+        self.setMinimumHeight(165)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_data(self, points: list[TimeSeriesPoint]) -> None:

@@ -26,7 +26,8 @@ class LiveFloorMapWidget(QWidget):
 
         self.setMouseTracking(True)
         self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.setMinimumHeight(262)
+        self.setMinimumWidth(0)
+        self.setMinimumHeight(250)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_scene_state(

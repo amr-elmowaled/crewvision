@@ -10,6 +10,7 @@ from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import (
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -25,7 +26,7 @@ from PyQt6.QtWidgets import (
 
 from ui.data_models import AnalyticsSnapshot, SampleDataProvider, TimeSeriesPoint
 from ui.theme import Colors, make_vector_icon
-from ui.widgets.cards import CardFrame, CleanComboBox, IconBadge, KpiCard
+from ui.widgets.cards import CardFrame, CleanComboBox, IconBadge, KpiCard, relayout_kpi_grid
 from ui.widgets.charts import (
     HorizontalBarChartWidget,
     SmoothAreaChartWidget,
@@ -131,22 +132,24 @@ class AnalyticsPage(QWidget):
         self.setObjectName("MainCanvas")
         self._snapshot: AnalyticsSnapshot = SampleDataProvider.get_analytics("Nov 21 – Nov 27, 2026")
         self._active_subtab = "overview"
+        self._compact_kpi: bool | None = None
+        self._compact_charts: bool | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        outer.addWidget(scroll)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(self._scroll)
 
         body = QWidget()
         body.setObjectName("MainCanvas")
-        scroll.setWidget(body)
+        self._scroll.setWidget(body)
 
         self._root = QVBoxLayout(body)
-        self._root.setContentsMargins(22, 16, 22, 18)
-        self._root.setSpacing(14)
+        self._root.setContentsMargins(20, 14, 20, 16)
+        self._root.setSpacing(12)
 
         self._build_header()
         self._build_subtab_bar()
@@ -156,6 +159,11 @@ class AnalyticsPage(QWidget):
 
         self.apply_snapshot(self._snapshot)
         self.set_subtab("overview")
+        self._update_responsive_layout(1100)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_responsive_layout(event.size().width())
 
     def _build_header(self) -> None:
         header = QHBoxLayout()
@@ -223,8 +231,9 @@ class AnalyticsPage(QWidget):
         self._root.addWidget(bar_wrap)
 
     def _build_kpi_row(self) -> None:
-        row = QHBoxLayout()
-        row.setSpacing(14)
+        self._kpi_grid = QGridLayout()
+        self._kpi_grid.setHorizontalSpacing(12)
+        self._kpi_grid.setVerticalSpacing(12)
 
         self._kpi_visits = KpiCard(
             "Customer Visits",
@@ -261,10 +270,13 @@ class AnalyticsPage(QWidget):
             delta_text="+8.1%",
         )
 
-        for card in (self._kpi_visits, self._kpi_occupancy, self._kpi_avg_time, self._kpi_service):
-            row.addWidget(card, stretch=1)
-
-        self._root.addLayout(row)
+        self._kpi_cards = (
+            self._kpi_visits,
+            self._kpi_occupancy,
+            self._kpi_avg_time,
+            self._kpi_service,
+        )
+        self._root.addLayout(self._kpi_grid)
 
     def _build_subtab_stack(self) -> None:
         self._subtab_stack = QStackedWidget()
@@ -272,43 +284,34 @@ class AnalyticsPage(QWidget):
 
         # Tab 0: Overview (2x2 charts grid matching mockup)
         overview_tab = QWidget()
-        ov_layout = QVBoxLayout(overview_tab)
-        ov_layout.setContentsMargins(0, 0, 0, 0)
-        ov_layout.setSpacing(14)
-
-        top_grid = QHBoxLayout()
-        top_grid.setSpacing(14)
+        self._ov_grid = QGridLayout(overview_tab)
+        self._ov_grid.setContentsMargins(0, 0, 0, 0)
+        self._ov_grid.setHorizontalSpacing(14)
+        self._ov_grid.setVerticalSpacing(14)
 
         # Top-left: Customer Visits & Peak Hours
-        peak_card, peak_layout = self._make_chart_card(
+        self._peak_card, peak_layout = self._make_chart_card(
             "Customer Visits & Peak Hours",
             "Visits by hour · selected week",
         )
         self._peak_chart = SmoothAreaChartWidget(y_max_override=300.0, y_tick_count=6)
         peak_layout.addWidget(self._peak_chart, stretch=1)
-        top_grid.addWidget(peak_card, stretch=6)
 
         # Top-right: Occupancy by Day
-        occ_card, occ_layout = self._make_chart_card("Occupancy by Day")
+        self._occ_card, occ_layout = self._make_chart_card("Occupancy by Day")
         self._occ_chart = VerticalBarChartWidget(unit_suffix="%", max_value=100.0)
         occ_layout.addWidget(self._occ_chart, stretch=1)
-        top_grid.addWidget(occ_card, stretch=4)
-        ov_layout.addLayout(top_grid)
-
-        bottom_grid = QHBoxLayout()
-        bottom_grid.setSpacing(14)
 
         # Bottom-left: Movement Heatmap
-        heat_card, heat_layout = self._make_chart_card(
+        self._heat_card, heat_layout = self._make_chart_card(
             "Movement Heatmap",
             "Relative movement density · selected week",
         )
         self._heatmap = MovementHeatmapWidget()
         heat_layout.addWidget(self._heatmap, stretch=1)
-        bottom_grid.addWidget(heat_card, stretch=6)
 
         # Bottom-right: Staff Activity
-        staff_card, staff_layout = self._make_chart_card(
+        self._staff_card, staff_layout = self._make_chart_card(
             "Staff Activity",
             "Observed service visits · selected week",
         )
@@ -319,8 +322,6 @@ class AnalyticsPage(QWidget):
             f"color: {Colors.TEXT_MUTED}; font-size: 11px; font-style: italic; border: none;"
         )
         staff_layout.addWidget(disclaimer)
-        bottom_grid.addWidget(staff_card, stretch=4)
-        ov_layout.addLayout(bottom_grid)
 
         self._subtab_indices["overview"] = self._subtab_stack.addWidget(overview_tab)
 
@@ -398,6 +399,31 @@ class AnalyticsPage(QWidget):
         self._subtab_indices["staff"] = self._subtab_stack.addWidget(staff_tab)
 
         self._root.addWidget(self._subtab_stack, stretch=1)
+
+    def _update_responsive_layout(self, avail_width: int) -> None:
+        compact_kpi = avail_width < 780
+        if compact_kpi != self._compact_kpi:
+            self._compact_kpi = compact_kpi
+            relayout_kpi_grid(self._kpi_grid, self._kpi_cards, compact_kpi)
+
+        compact_charts = avail_width < 820
+        if compact_charts != self._compact_charts:
+            self._compact_charts = compact_charts
+            cards = (self._peak_card, self._occ_card, self._heat_card, self._staff_card)
+            for card in cards:
+                self._ov_grid.removeWidget(card)
+            if compact_charts:
+                self._ov_grid.setColumnStretch(0, 1)
+                self._ov_grid.setColumnStretch(1, 0)
+                for row, card in enumerate(cards):
+                    self._ov_grid.addWidget(card, row, 0)
+            else:
+                self._ov_grid.setColumnStretch(0, 6)
+                self._ov_grid.setColumnStretch(1, 4)
+                self._ov_grid.addWidget(self._peak_card, 0, 0)
+                self._ov_grid.addWidget(self._occ_card, 0, 1)
+                self._ov_grid.addWidget(self._heat_card, 1, 0)
+                self._ov_grid.addWidget(self._staff_card, 1, 1)
 
     def _make_chart_card(self, title: str, subtitle: str | None = None) -> tuple[CardFrame, QVBoxLayout]:
         card = CardFrame()

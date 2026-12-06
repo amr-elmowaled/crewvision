@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QHBoxLayout, QMainWindow, QStackedWidget, QWidget
 
 from ui.pages.overview_page import OverviewPage
@@ -18,8 +19,7 @@ class CrewVisionMainWindow(QMainWindow):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("CrewVision — Restaurant Analytics & Monitoring")
-        self.resize(1380, 860)
-        self.setMinimumSize(1120, 720)
+        self._initial_frame_checked = False
         self.setStyleSheet(APP_STYLESHEET)
 
         central = QWidget()
@@ -41,6 +41,64 @@ class CrewVisionMainWindow(QMainWindow):
 
         self.sidebar.page_selected.connect(self.navigate_to)
         self.navigate_to("overview")
+        self.fit_to_screen()
+
+    def fit_to_screen(self) -> None:
+        """Size and center the window inside the current screen's available work area."""
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is None:
+            self.setMinimumSize(840, 540)
+            self.resize(1280, 720)
+            return
+
+        avail = screen.availableGeometry()
+        # Reserve margin for OS title bar and window frame borders
+        max_client_w = max(640, avail.width() - 28)
+        max_client_h = max(460, avail.height() - 56)
+
+        min_w = min(840, max_client_w)
+        min_h = min(520, max_client_h)
+        self.setMinimumSize(min_w, min_h)
+
+        target_w = min(1360, max_client_w, max(min_w, int(avail.width() * 0.90)))
+        target_h = min(820, max_client_h, max(min_h, int(avail.height() * 0.88)))
+        self.resize(target_w, target_h)
+
+        x = avail.left() + max(8, (avail.width() - target_w) // 2)
+        y = avail.top() + max(8, (avail.height() - target_h - 32) // 2)
+        self.move(x, y)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._initial_frame_checked:
+            self._initial_frame_checked = True
+            self._clamp_frame_to_screen()
+
+    def _clamp_frame_to_screen(self) -> None:
+        """Ensure realized OS window borders and title bar fit completely on screen."""
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        frame = self.frameGeometry()
+        if frame.height() > avail.height() or frame.width() > avail.width():
+            new_w = max(self.minimumWidth(), self.width() - max(0, frame.width() - avail.width() + 8))
+            new_h = max(self.minimumHeight(), self.height() - max(0, frame.height() - avail.height() + 8))
+            self.resize(new_w, new_h)
+            frame = self.frameGeometry()
+
+        dx = 0
+        dy = 0
+        if frame.right() > avail.right():
+            dx = avail.right() - frame.right()
+        elif frame.left() < avail.left():
+            dx = avail.left() - frame.left()
+        if frame.bottom() > avail.bottom():
+            dy = avail.bottom() - frame.bottom()
+        elif frame.top() < avail.top():
+            dy = avail.top() - frame.top()
+        if dx or dy:
+            self.move(self.x() + dx, self.y() + dy)
 
     def _init_default_pages(self) -> None:
         overview_page = OverviewPage()

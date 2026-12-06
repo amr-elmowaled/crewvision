@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QPoint, QRect, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QCursor, QPainter
 from PyQt6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -78,20 +80,22 @@ class KpiCard(CardFrame):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(82)
+        self.setMinimumWidth(0)
+        self.setMinimumHeight(76)
 
         root = QHBoxLayout(self)
-        root.setContentsMargins(15, 11, 15, 11)
+        root.setContentsMargins(14, 10, 14, 10)
         root.setSpacing(12)
 
-        self._badge = IconBadge(icon_name, icon_fg, icon_bg, size=42)
+        self._badge = IconBadge(icon_name, icon_fg, icon_bg, size=40)
         root.addWidget(self._badge, alignment=Qt.AlignmentFlag.AlignTop)
 
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(3)
+        text_col.setSpacing(2)
 
         self._title_label = QLabel(title)
+        self._title_label.setWordWrap(True)
         self._title_label.setStyleSheet(
             f"color: {Colors.TEXT_MUTED}; font-size: 12px; font-weight: 500; border: none; background: transparent;"
         )
@@ -255,3 +259,89 @@ class CleanComboBox(QComboBox):
         painter.drawLine(QPointF(cx - 4.0, cy), QPointF(cx, cy + 4.0))
         painter.drawLine(QPointF(cx, cy + 4.0), QPointF(cx + 4.0, cy))
         painter.end()
+
+
+class FlowLayout(QLayout):
+    """Responsive wrapping layout for legend chips and tag groups."""
+
+    def __init__(self, spacing: int = 10, v_spacing: int = 6, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._h_spacing = spacing
+        self._v_spacing = v_spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item: QLayoutItem) -> None:  # noqa: N802
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:  # noqa: N802
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return self._do_layout(QRect(0, 0, width, 0), dry_run=True)
+
+    def setGeometry(self, rect: QRect) -> None:  # noqa: N802
+        super().setGeometry(rect)
+        self._do_layout(rect, dry_run=False)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:  # noqa: N802
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        left, top, right, bottom = self.getContentsMargins()
+        size += QSize(left + right, top + bottom)
+        return size
+
+    def _do_layout(self, rect: QRect, dry_run: bool) -> int:
+        left, top, right, bottom = self.getContentsMargins()
+        effective = rect.adjusted(left, top, -right, -bottom)
+        x = effective.x()
+        y = effective.y()
+        line_height = 0
+
+        for item in self._items:
+            hint = item.sizeHint()
+            next_x = x + hint.width() + self._h_spacing
+            if next_x - self._h_spacing > effective.right() and line_height > 0:
+                x = effective.x()
+                y += line_height + self._v_spacing
+                next_x = x + hint.width() + self._h_spacing
+                line_height = 0
+            if not dry_run:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x
+            line_height = max(line_height, hint.height())
+
+        return y + line_height - rect.y() + bottom
+
+
+def relayout_kpi_grid(grid, cards: tuple[QWidget, ...], compact: bool) -> None:
+    """Arrange 4 KPI cards in a 2x2 grid when compact or a 1x4 row when wide."""
+    for card in cards:
+        grid.removeWidget(card)
+    cols = 2 if compact else 4
+    for col in range(4):
+        grid.setColumnStretch(col, 1 if col < cols else 0)
+    for idx, card in enumerate(cards):
+        row = idx // cols
+        col = idx % cols
+        grid.addWidget(card, row, col)

@@ -61,7 +61,8 @@ class MovementHeatmapWidget(QWidget):
         super().__init__(parent)
         self._points: list[HeatmapPoint] = []
         self._cached_image: QImage | None = None
-        self.setMinimumHeight(175)
+        self.setMinimumWidth(0)
+        self.setMinimumHeight(165)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_points(self, points: list[HeatmapPoint]) -> None:

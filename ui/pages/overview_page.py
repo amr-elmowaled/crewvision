@@ -6,6 +6,7 @@ from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QCursor, QFont, QLinearGradient, QPainter, QPen
 from PyQt6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -16,7 +17,16 @@ from PyQt6.QtWidgets import (
 
 from ui.data_models import OverviewSnapshot, SampleDataProvider, TableState, TableStatus
 from ui.theme import Colors, make_vector_icon
-from ui.widgets.cards import AlertRowButton, CardFrame, CleanComboBox, IconBadge, KpiCard, StatusPill
+from ui.widgets.cards import (
+    AlertRowButton,
+    CardFrame,
+    CleanComboBox,
+    FlowLayout,
+    IconBadge,
+    KpiCard,
+    StatusPill,
+    relayout_kpi_grid,
+)
 from ui.widgets.charts import SmoothAreaChartWidget
 from ui.widgets.floor_map import LiveFloorMapWidget
 
@@ -151,29 +161,35 @@ class OverviewPage(QWidget):
         self.setObjectName("MainCanvas")
         self._snapshot: OverviewSnapshot = SampleDataProvider.get_overview("Today")
         self._selected_table_id: int = self._snapshot.selected_table_id
+        self._compact_kpi: bool | None = None
+        self._compact_sections: bool | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        outer.addWidget(scroll)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(self._scroll)
 
         body = QWidget()
         body.setObjectName("MainCanvas")
-        scroll.setWidget(body)
+        self._scroll.setWidget(body)
 
         self._root = QVBoxLayout(body)
-        self._root.setContentsMargins(22, 16, 22, 18)
-        self._root.setSpacing(14)
+        self._root.setContentsMargins(20, 14, 20, 16)
+        self._root.setSpacing(12)
 
         self._build_header()
         self._build_kpi_row()
-        self._build_middle_section()
-        self._build_bottom_section()
+        self._build_content_grid()
 
         self.apply_snapshot(self._snapshot)
+        self._update_responsive_layout(1100)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_responsive_layout(event.size().width())
 
     def _build_header(self) -> None:
         header = QHBoxLayout()
@@ -203,8 +219,9 @@ class OverviewPage(QWidget):
         self._root.addLayout(header)
 
     def _build_kpi_row(self) -> None:
-        row = QHBoxLayout()
-        row.setSpacing(14)
+        self._kpi_grid = QGridLayout()
+        self._kpi_grid.setHorizontalSpacing(12)
+        self._kpi_grid.setVerticalSpacing(12)
 
         self._kpi_customers = KpiCard("Customers Now", "38", "people", Colors.TEAL, Colors.TEAL_LIGHT)
         self._kpi_tables = KpiCard("Occupied Tables", "12 / 18", "tables", Colors.TEAL, Colors.TEAL_LIGHT)
@@ -217,20 +234,24 @@ class OverviewPage(QWidget):
             Colors.AMBER_LIGHT,
         )
 
-        for card in (self._kpi_customers, self._kpi_tables, self._kpi_staff, self._kpi_awaiting):
-            row.addWidget(card, stretch=1)
+        self._kpi_cards = (
+            self._kpi_customers,
+            self._kpi_tables,
+            self._kpi_staff,
+            self._kpi_awaiting,
+        )
+        self._root.addLayout(self._kpi_grid)
 
-        self._root.addLayout(row)
-
-    def _build_middle_section(self) -> None:
-        middle = QHBoxLayout()
-        middle.setSpacing(16)
+    def _build_content_grid(self) -> None:
+        self._content_grid = QGridLayout()
+        self._content_grid.setHorizontalSpacing(14)
+        self._content_grid.setVerticalSpacing(14)
 
         # Left 2/3: Live Floor Map card
-        map_card = CardFrame()
-        map_layout = QVBoxLayout(map_card)
-        map_layout.setContentsMargins(18, 16, 18, 14)
-        map_layout.setSpacing(12)
+        self._map_card = CardFrame()
+        map_layout = QVBoxLayout(self._map_card)
+        map_layout.setContentsMargins(16, 14, 16, 12)
+        map_layout.setSpacing(10)
 
         map_title = QLabel("Live Floor Map")
         map_title.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; font-size: 15px; font-weight: 700; border: none;")
@@ -240,34 +261,36 @@ class OverviewPage(QWidget):
         self._floor_map.table_selected.connect(self._on_table_selected)
         map_layout.addWidget(self._floor_map, stretch=1)
 
-        legend = QHBoxLayout()
-        legend.setSpacing(11)
-        legend.addWidget(_LegendChip("Occupied", "#2BB89A"))
-        legend.addWidget(_LegendChip("Empty", "#CBD5E1"))
-        legend.addWidget(_LegendChip("Needs Attention", Colors.AMBER_FILL))
+        legend_row = QHBoxLayout()
+        legend_row.setSpacing(10)
+
+        legend_wrap = QWidget()
+        legend_flow = FlowLayout(spacing=11, v_spacing=4, parent=legend_wrap)
+        legend_flow.addWidget(_LegendChip("Occupied", "#2BB89A"))
+        legend_flow.addWidget(_LegendChip("Empty", "#CBD5E1"))
+        legend_flow.addWidget(_LegendChip("Needs Attention", Colors.AMBER_FILL))
         self._staff_legend = _LegendChip("Staff (6)", Colors.BLUE)
-        legend.addWidget(self._staff_legend)
-        legend.addWidget(_LegendChip("Selected", "#14B8A6", outlined=True))
-        legend.addStretch(1)
+        legend_flow.addWidget(self._staff_legend)
+        legend_flow.addWidget(_LegendChip("Selected", "#14B8A6", outlined=True))
+        legend_row.addWidget(legend_wrap, stretch=1)
 
         self._tables_summary_lbl = QLabel("Tables: 18 | Occupied: 12")
         self._tables_summary_lbl.setStyleSheet(
             f"color: {Colors.TEXT_SECONDARY}; font-size: 11px; font-weight: 600; border: none;"
         )
-        legend.addWidget(self._tables_summary_lbl)
-        map_layout.addLayout(legend)
-
-        middle.addWidget(map_card, stretch=2)
+        legend_row.addWidget(self._tables_summary_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
+        map_layout.addLayout(legend_row)
 
         # Right 1/3: Needs Attention + Selected Table cards
-        right_col = QVBoxLayout()
-        right_col.setSpacing(16)
+        self._right_col_widget = QWidget()
+        right_col = QVBoxLayout(self._right_col_widget)
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(14)
 
-        # Needs Attention card
         alerts_card = CardFrame()
         alerts_layout = QVBoxLayout(alerts_card)
-        alerts_layout.setContentsMargins(18, 16, 18, 16)
-        alerts_layout.setSpacing(10)
+        alerts_layout.setContentsMargins(16, 14, 16, 14)
+        alerts_layout.setSpacing(8)
 
         alerts_title = QLabel("Needs Attention")
         alerts_title.setStyleSheet(
@@ -276,15 +299,14 @@ class OverviewPage(QWidget):
         alerts_layout.addWidget(alerts_title)
 
         self._alerts_container = QVBoxLayout()
-        self._alerts_container.setSpacing(8)
+        self._alerts_container.setSpacing(7)
         alerts_layout.addLayout(self._alerts_container)
         right_col.addWidget(alerts_card)
 
-        # Selected Table details card
         table_card = CardFrame()
         table_layout = QVBoxLayout(table_card)
-        table_layout.setContentsMargins(18, 16, 18, 16)
-        table_layout.setSpacing(12)
+        table_layout.setContentsMargins(16, 14, 16, 14)
+        table_layout.setSpacing(10)
 
         top_row = QHBoxLayout()
         self._selected_title_lbl = QLabel("Table 07")
@@ -296,7 +318,7 @@ class OverviewPage(QWidget):
         self._selected_status_badge = QLabel("Needs Attention")
         top_row.addWidget(self._selected_status_badge)
         top_row.addStretch(1)
-        top_row.addWidget(IconBadge("tables", Colors.TEAL, Colors.TEAL_LIGHT, size=34))
+        top_row.addWidget(IconBadge("tables", Colors.TEAL, Colors.TEAL_LIGHT, size=32))
         table_layout.addLayout(top_row)
 
         self._guests_row_lbl = self._add_detail_row(table_layout, "people", "4 guests")
@@ -311,29 +333,12 @@ class OverviewPage(QWidget):
         table_layout.addWidget(view_cam_btn)
 
         right_col.addWidget(table_card, stretch=1)
-        middle.addLayout(right_col, stretch=1)
 
-        self._root.addLayout(middle)
-
-    def _add_detail_row(self, parent_layout: QVBoxLayout, icon_name: str, text: str) -> QLabel:
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        row.addWidget(IconBadge(icon_name, Colors.TEXT_SECONDARY, Colors.BG_CANVAS, size=24))
-        lbl = QLabel(text)
-        lbl.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; font-size: 13px; border: none;")
-        row.addWidget(lbl, stretch=1)
-        parent_layout.addLayout(row)
-        return lbl
-
-    def _build_bottom_section(self) -> None:
-        bottom = QHBoxLayout()
-        bottom.setSpacing(16)
-
-        # Left 2/3: Customer Activity chart
-        activity_card = CardFrame()
-        activity_layout = QVBoxLayout(activity_card)
-        activity_layout.setContentsMargins(18, 16, 18, 14)
-        activity_layout.setSpacing(8)
+        # Bottom-left 2/3: Customer Activity chart
+        self._activity_card = CardFrame()
+        activity_layout = QVBoxLayout(self._activity_card)
+        activity_layout.setContentsMargins(16, 14, 16, 12)
+        activity_layout.setSpacing(6)
 
         activity_title = QLabel("Customer Activity")
         activity_title.setStyleSheet(
@@ -348,13 +353,12 @@ class OverviewPage(QWidget):
             label_stride=1,
         )
         activity_layout.addWidget(self._activity_chart, stretch=1)
-        bottom.addWidget(activity_card, stretch=2)
 
-        # Right 1/3: Camera Status card
-        cam_card = CardFrame()
-        cam_layout = QVBoxLayout(cam_card)
-        cam_layout.setContentsMargins(18, 16, 18, 16)
-        cam_layout.setSpacing(12)
+        # Bottom-right 1/3: Camera Status card
+        self._cam_card = CardFrame()
+        cam_layout = QVBoxLayout(self._cam_card)
+        cam_layout.setContentsMargins(16, 14, 16, 14)
+        cam_layout.setSpacing(10)
 
         cam_title = QLabel("Camera Status")
         cam_title.setStyleSheet(
@@ -377,9 +381,51 @@ class OverviewPage(QWidget):
         cam_body.addWidget(self._cam_preview, stretch=2)
 
         cam_layout.addLayout(cam_body, stretch=1)
-        bottom.addWidget(cam_card, stretch=1)
+        self._root.addLayout(self._content_grid)
 
-        self._root.addLayout(bottom)
+    def _update_responsive_layout(self, avail_width: int) -> None:
+        compact_kpi = avail_width < 760
+        if compact_kpi != self._compact_kpi:
+            self._compact_kpi = compact_kpi
+            relayout_kpi_grid(self._kpi_grid, self._kpi_cards, compact_kpi)
+
+        compact_sections = avail_width < 820
+        if compact_sections != self._compact_sections:
+            self._compact_sections = compact_sections
+            for widget in (
+                self._map_card,
+                self._right_col_widget,
+                self._activity_card,
+                self._cam_card,
+            ):
+                self._content_grid.removeWidget(widget)
+
+            if compact_sections:
+                self._content_grid.setColumnStretch(0, 1)
+                self._content_grid.setColumnStretch(1, 0)
+                self._content_grid.setColumnStretch(2, 0)
+                self._content_grid.addWidget(self._map_card, 0, 0)
+                self._content_grid.addWidget(self._right_col_widget, 1, 0)
+                self._content_grid.addWidget(self._activity_card, 2, 0)
+                self._content_grid.addWidget(self._cam_card, 3, 0)
+            else:
+                self._content_grid.setColumnStretch(0, 1)
+                self._content_grid.setColumnStretch(1, 1)
+                self._content_grid.setColumnStretch(2, 1)
+                self._content_grid.addWidget(self._map_card, 0, 0, 1, 2)
+                self._content_grid.addWidget(self._right_col_widget, 0, 2, 1, 1)
+                self._content_grid.addWidget(self._activity_card, 1, 0, 1, 2)
+                self._content_grid.addWidget(self._cam_card, 1, 2, 1, 1)
+
+    def _add_detail_row(self, parent_layout: QVBoxLayout, icon_name: str, text: str) -> QLabel:
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        row.addWidget(IconBadge(icon_name, Colors.TEXT_SECONDARY, Colors.BG_CANVAS, size=24))
+        lbl = QLabel(text)
+        lbl.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; font-size: 13px; border: none;")
+        row.addWidget(lbl, stretch=1)
+        parent_layout.addLayout(row)
+        return lbl
 
     def _make_camera_status_box(
         self,

@@ -211,7 +211,7 @@ class SampleDataProvider:
             StaffFloorMarker("ST-002", "Jana Samir", "JS", "Waiter", 0.56, 0.34),
             StaffFloorMarker("ST-003", "Mostafa Tarek", "MT", "Waiter", 0.32, 0.56),
             StaffFloorMarker("ST-004", "Eman Lotfy", "EL", "Waiter", 0.56, 0.56),
-            StaffFloorMarker("ST-005", "Ramy Diab", "RD", "Host", 0.49, 0.84),
+            StaffFloorMarker("ST-005", "Ramy Diab", "RD", "Host", 0.50, 0.78),
             StaffFloorMarker("ST-006", "Karim Adel", "KP", "Waiter", 0.83, 0.78),
         ]
 

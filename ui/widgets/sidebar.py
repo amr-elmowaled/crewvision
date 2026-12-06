@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QCursor
-from PyQt6.QtWidgets import QFrame, QLabel, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QFrame, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from ui.theme import BrandLogoWidget, Colors, make_vector_icon
 
@@ -28,7 +28,7 @@ class _NavButton(QPushButton):
         self.setCheckable(True)
         self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.setIconSize(QSize(18, 18))
-        self.setMinimumHeight(40)
+        self.setMinimumHeight(36)
         self.set_active(False)
 
     def set_active(self, active: bool) -> None:
@@ -79,32 +79,51 @@ class SidebarWidget(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("SidebarFrame")
-        self.setFixedWidth(216)
+        self.setFixedWidth(206)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 18, 14, 16)
+        layout.setContentsMargins(12, 14, 12, 12)
         layout.setSpacing(6)
 
         self._logo = BrandLogoWidget()
         layout.addWidget(self._logo)
-        layout.addSpacing(14)
+        layout.addSpacing(8)
+
+        # Scrollable upper navigation container so primary items remain accessible on compact screens
+        nav_scroll = QScrollArea()
+        nav_scroll.setObjectName("NavScroll")
+        nav_scroll.setWidgetResizable(True)
+        nav_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        nav_scroll.setStyleSheet("QScrollArea#NavScroll { background: transparent; border: none; }")
+
+        nav_container = QWidget()
+        nav_container.setObjectName("NavContainer")
+        nav_container.setStyleSheet("QWidget#NavContainer { background: transparent; }")
+        nav_layout = QVBoxLayout(nav_container)
+        nav_layout.setContentsMargins(0, 0, 0, 0)
+        nav_layout.setSpacing(4)
+        nav_scroll.setWidget(nav_container)
 
         self._buttons: dict[str, _NavButton] = {}
         for key, label, icon_name in NAV_ITEMS:
+            btn = _NavButton(key, label, icon_name)
+            btn.clicked.connect(lambda _checked=False, k=key: self._on_button_clicked(k))
+            self._buttons[key] = btn
+
             if key == "settings":
-                layout.addStretch(1)
+                nav_layout.addStretch(1)
+                layout.addWidget(nav_scroll, stretch=1)
                 divider = QFrame()
                 divider.setFixedHeight(1)
                 divider.setStyleSheet(f"background-color: {Colors.BORDER}; border: none;")
                 layout.addWidget(divider)
-                layout.addSpacing(6)
+                layout.addSpacing(4)
+                layout.addWidget(btn)
+            else:
+                nav_layout.addWidget(btn)
 
-            btn = _NavButton(key, label, icon_name)
-            btn.clicked.connect(lambda _checked=False, k=key: self._on_button_clicked(k))
-            self._buttons[key] = btn
-            layout.addWidget(btn)
-
-        layout.addSpacing(6)
+        layout.addSpacing(4)
         footer = QLabel("Semester 1 · Prototype")
         footer.setStyleSheet(
             f"color: {Colors.TEXT_MUTED}; font-size: 11px; padding-left: 14px; border: none;"
