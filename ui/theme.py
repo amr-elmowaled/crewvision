@@ -273,6 +273,18 @@ def paint_vector_icon(
         painter.drawLine(QPointF(x + w * 0.14, y + h * 0.42), QPointF(x + w * 0.86, y + h * 0.42))
         painter.drawLine(QPointF(x + w * 0.34, y + h * 0.12), QPointF(x + w * 0.34, y + h * 0.28))
         painter.drawLine(QPointF(x + w * 0.66, y + h * 0.12), QPointF(x + w * 0.66, y + h * 0.28))
+    elif icon_name == "location":
+        # Map pin contour + center dot
+        r = w * 0.27
+        pin_cy = y + h * 0.38
+        pin = QPainterPath()
+        pin.moveTo(cx - r, pin_cy)
+        pin.arcTo(QRectF(cx - r, pin_cy - r, 2 * r, 2 * r), 180.0, -180.0)
+        pin.quadTo(cx + r, y + h * 0.64, cx, y + h * 0.88)
+        pin.quadTo(cx - r, y + h * 0.64, cx - r, pin_cy)
+        painter.drawPath(pin)
+        ir = w * 0.10
+        painter.drawEllipse(QRectF(cx - ir, pin_cy - ir, 2 * ir, 2 * ir))
     elif icon_name == "export":
         painter.drawLine(QPointF(cx, y + h * 0.14), QPointF(cx, y + h * 0.64))
         painter.drawLine(QPointF(cx - w * 0.18, y + h * 0.46), QPointF(cx, y + h * 0.64))

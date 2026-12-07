@@ -20,16 +20,35 @@ from ui.data_models import TimeSeriesPoint
 from ui.theme import Colors
 
 
+_UNSET = object()
+
+
+def _nice_axis_ticks(raw_max: float, min_ticks: int = 4, max_ticks: int = 6) -> tuple[float, int]:
+    """Return ``(axis_max, tick_count)`` with crisp round tick intervals."""
+    if raw_max <= 0:
+        return 10.0, 5
+    padded = raw_max * 1.06
+    exp = math.floor(math.log10(padded))
+    candidates: list[float] = []
+    for power in (exp - 2, exp - 1, exp):
+        base = 10.0**power
+        for mult in (1.0, 2.0, 2.5, 5.0):
+            candidates.append(mult * base)
+
+    for step in sorted(candidates):
+        ticks = int(math.ceil(padded / step))
+        if min_ticks <= ticks <= max_ticks:
+            return step * ticks, ticks
+
+    step = candidates[-1]
+    ticks = max(min_ticks, int(math.ceil(padded / step)))
+    return step * ticks, ticks
+
+
 def _nice_axis_max(raw_max: float) -> float:
     """Compute a clean rounded upper bound for chart Y/X scales."""
-    if raw_max <= 0:
-        return 10.0
-    magnitude = 10 ** math.floor(math.log10(raw_max))
-    for mult in (1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 5.0, 6.0, 10.0):
-        candidate = mult * magnitude
-        if candidate >= raw_max:
-            return candidate
-    return 10.0 * magnitude
+    axis_max, _ = _nice_axis_ticks(raw_max)
+    return axis_max
 
 
 class SmoothAreaChartWidget(QWidget):
@@ -60,12 +79,16 @@ class SmoothAreaChartWidget(QWidget):
     def set_data(
         self,
         points: list[TimeSeriesPoint],
-        y_max_override: float | None = None,
+        y_max_override: float | None | object = _UNSET,
     ) -> None:
-        """Replace chart series points and trigger repaint."""
+        """Replace chart series points and trigger repaint.
+
+        Passing ``y_max_override=None`` clears any previous cap and enables
+        automatic Y-axis scaling; omitting it preserves the existing cap.
+        """
         self._points = list(points)
-        if y_max_override is not None:
-            self._y_max_override = y_max_override
+        if y_max_override is not _UNSET:
+            self._y_max_override = y_max_override  # type: ignore[assignment]
         self._hover_index = None
         self.update()
 
@@ -95,7 +118,7 @@ class SmoothAreaChartWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        left_pad = 54.0 if self._y_axis_title else 42.0
+        left_pad = 58.0 if self._y_axis_title else 46.0
         right_pad = 20.0
         top_pad = 16.0
         bottom_pad = 30.0
@@ -108,14 +131,18 @@ class SmoothAreaChartWidget(QWidget):
 
         # Determine Y scale
         max_val = max((p.value for p in self._points), default=10.0)
-        y_max = self._y_max_override if self._y_max_override is not None else _nice_axis_max(max_val * 1.12)
+        if self._y_max_override is not None:
+            y_max = self._y_max_override
+            tick_count = self._y_tick_count
+        else:
+            y_max, tick_count = _nice_axis_ticks(max_val, min_ticks=4, max_ticks=6)
 
         # Horizontal gridlines + Y labels
         tick_font = QFont("Segoe UI", 9)
         painter.setFont(tick_font)
         grid_pen = QPen(QColor("#E2E8F0"), 1.0)
-        for i in range(self._y_tick_count + 1):
-            frac = i / self._y_tick_count
+        for i in range(tick_count + 1):
+            frac = i / tick_count
             y_pos = plot.bottom() - frac * plot.height()
             painter.setPen(grid_pen)
             painter.drawLine(QPointF(plot.left(), y_pos), QPointF(plot.right(), y_pos))
@@ -348,8 +375,8 @@ class VerticalBarChartWidget(QWidget):
             painter.drawPath(path)
 
             # Value label above bar
-            painter.setPen(QColor(Colors.TEXT_PRIMARY))
-            painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+            painter.setPen(QColor(Colors.TEAL_TEXT if is_hovered else Colors.TEXT_PRIMARY))
+            painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold if is_hovered else QFont.Weight.DemiBold))
             painter.drawText(
                 QRectF(cx - 26.0, by - 20.0, 52.0, 18.0),
                 Qt.AlignmentFlag.AlignCenter,
@@ -357,8 +384,8 @@ class VerticalBarChartWidget(QWidget):
             )
 
             # X category label
-            painter.setPen(QColor(Colors.TEXT_MUTED))
-            painter.setFont(QFont("Segoe UI", 9))
+            painter.setPen(QColor(Colors.TEXT_PRIMARY if is_hovered else Colors.TEXT_MUTED))
+            painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold if is_hovered else QFont.Weight.Normal))
             painter.drawText(
                 QRectF(cx - slot_w / 2.0, plot.bottom() + 5.0, slot_w, 18.0),
                 Qt.AlignmentFlag.AlignCenter,
@@ -409,7 +436,7 @@ class HorizontalBarChartWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        left_pad, right_pad, top_pad, bottom_pad = 64.0, 44.0, 10.0, 26.0
+        left_pad, right_pad, top_pad, bottom_pad = 64.0, 50.0, 10.0, 26.0
         plot = QRectF(
             left_pad,
             top_pad,
@@ -418,10 +445,9 @@ class HorizontalBarChartWidget(QWidget):
         )
 
         raw_max = max((p.value for p in self._points), default=100.0)
-        x_max = _nice_axis_max(raw_max * 1.12)
+        x_max, tick_count = _nice_axis_ticks(raw_max, min_ticks=4, max_ticks=6)
 
         # Vertical subtle scale ticks
-        tick_count = 6
         painter.setFont(QFont("Segoe UI", 9))
         for i in range(tick_count + 1):
             frac = i / tick_count
@@ -430,7 +456,7 @@ class HorizontalBarChartWidget(QWidget):
             painter.drawLine(QPointF(x_pos, plot.top()), QPointF(x_pos, plot.bottom()))
             painter.setPen(QColor(Colors.TEXT_MUTED))
             painter.drawText(
-                QRectF(x_pos - 24.0, plot.bottom() + 4.0, 48.0, 18.0),
+                QRectF(x_pos - 26.0, plot.bottom() + 4.0, 52.0, 18.0),
                 Qt.AlignmentFlag.AlignCenter,
                 str(int(round(frac * x_max))),
             )
@@ -452,16 +478,17 @@ class HorizontalBarChartWidget(QWidget):
             bar_rect = QRectF(plot.left(), cy - bar_h / 2.0, bw, bar_h)
             rects.append(bar_rect)
 
+            is_hovered = idx == self._hover_index
+
             # Row label on left
-            painter.setPen(QColor(Colors.TEXT_PRIMARY))
-            painter.setFont(QFont("Segoe UI", 10, QFont.Weight.Medium))
+            painter.setPen(QColor(Colors.TEAL_TEXT if is_hovered else Colors.TEXT_PRIMARY))
+            painter.setFont(QFont("Segoe UI", 10, QFont.Weight.DemiBold if is_hovered else QFont.Weight.Medium))
             painter.drawText(
                 QRectF(4.0, cy - 11.0, left_pad - 12.0, 22.0),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                 pt.label,
             )
 
-            is_hovered = idx == self._hover_index
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(Colors.TEAL_HOVER if is_hovered else Colors.TEAL))
             r = min(5.0, bw / 2.0, bar_h / 2.0)
@@ -476,13 +503,34 @@ class HorizontalBarChartWidget(QWidget):
             painter.drawPath(path)
 
             # Numeric label at bar tip
-            painter.setPen(QColor(Colors.TEXT_PRIMARY))
-            painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+            val_int = int(round(pt.value))
+            val_txt = f"{val_int:,}" if val_int >= 1000 else str(val_int)
+            painter.setPen(QColor(Colors.TEAL_TEXT if is_hovered else Colors.TEXT_PRIMARY))
+            painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold if is_hovered else QFont.Weight.DemiBold))
             painter.drawText(
-                QRectF(bar_rect.right() + 6.0, cy - 10.0, 38.0, 20.0),
+                QRectF(bar_rect.right() + 6.0, cy - 10.0, 44.0, 20.0),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                str(int(round(pt.value))),
+                val_txt,
             )
+
+        if self._hover_index is not None and 0 <= self._hover_index < n:
+            hpt = self._points[self._hover_index]
+            hrect = rects[self._hover_index]
+            tip = f"{hpt.label}: {int(round(hpt.value)):,} service visits"
+            tip_font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+            fm = QFontMetrics(tip_font)
+            tw = fm.horizontalAdvance(tip) + 18.0
+            th = 24.0
+            tx = max(plot.left(), min(self.width() - tw - 6.0, hrect.right() - tw * 0.5))
+            ty = max(2.0, hrect.top() - th - 5.0)
+            if ty < 4.0:
+                ty = hrect.bottom() + 5.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(Colors.TEXT_PRIMARY))
+            painter.drawRoundedRect(QRectF(tx, ty, tw, th), 6.0, 6.0)
+            painter.setPen(QColor("#FFFFFF"))
+            painter.setFont(tip_font)
+            painter.drawText(QRectF(tx, ty, tw, th), Qt.AlignmentFlag.AlignCenter, tip)
 
         self._bar_rects = rects
         painter.end()

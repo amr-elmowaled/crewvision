@@ -149,6 +149,15 @@ class StaffActivityRow:
     active_minutes: int
     idle_minutes: int
     assigned_tables: str
+    attendance_status: str = "On shift"
+    shift_hours: float = 6.5
+    distance_meters: int = 0
+
+    @property
+    def active_pct(self) -> int:
+        """Percentage of observed shift time spent actively working."""
+        total = self.active_minutes + self.idle_minutes
+        return int(round((self.active_minutes / total) * 100.0)) if total > 0 else 0
 
 
 @dataclass(frozen=True)
@@ -184,6 +193,8 @@ class AnalyticsSnapshot:
     table_breakdown: list[TableAnalyticsRow] = field(default_factory=list)
     peak_activity_summary: str = ""
     most_occupied_summary: str = ""
+    period_caption: str = "selected week"
+    comparison_label: str = "vs previous week"
 
 
 class SampleDataProvider:
@@ -328,8 +339,51 @@ class SampleDataProvider:
 
     @staticmethod
     def get_analytics(date_range: str = "Nov 21 – Nov 27, 2026") -> AnalyticsSnapshot:
+        today_preset = {
+            "period_caption": "today",
+            "comparison_label": "vs yesterday",
+            "visits": 194,
+            "visits_delta": "+6.8%",
+            "occ": 71,
+            "occ_delta": "+3.1 pts",
+            "time": 44,
+            "time_delta": "-2 min",
+            "service": 142,
+            "service_delta": "+4.9%",
+            "hourly": [14, 24, 35, 29, 46, 62, 40],
+            "daily": [54, 58, 61, 66, 75, 84, 71],
+            "staff_rows": [
+                StaffActivityRow("ST-001", "Ahmed", 44, 342, 48, "Table 01, 07, 15", "Present · 10:02 AM", 6.5, 2940),
+                StaffActivityRow("ST-002", "Omar", 38, 318, 62, "Table 05, 12, 17", "Present · 10:05 AM", 6.3, 2610),
+                StaffActivityRow("ST-003", "Sara", 33, 295, 55, "Table 03, 08, 16", "Present · 10:08 AM", 5.8, 2380),
+                StaffActivityRow("ST-004", "Karim", 27, 270, 74, "Table 10, 14, 18", "Present · 10:15 AM", 5.7, 2090),
+            ],
+            "table_rows": [
+                TableAnalyticsRow(7, "Table 07", 89, 46, 8),
+                TableAnalyticsRow(8, "Table 08", 84, 49, 7),
+                TableAnalyticsRow(12, "Table 12", 81, 52, 6),
+                TableAnalyticsRow(1, "Table 01", 76, 43, 6),
+                TableAnalyticsRow(3, "Table 03", 70, 41, 5),
+                TableAnalyticsRow(16, "Table 16", 66, 39, 5),
+            ],
+            "heatmap": [
+                HeatmapPoint(0.22, 0.50, 0.58),
+                HeatmapPoint(0.36, 0.46, 0.86),
+                HeatmapPoint(0.50, 0.50, 0.92),
+                HeatmapPoint(0.66, 0.52, 0.72),
+                HeatmapPoint(0.84, 0.50, 0.88),
+                HeatmapPoint(0.86, 0.36, 0.52),
+                HeatmapPoint(0.86, 0.64, 0.48),
+                HeatmapPoint(0.14, 0.50, 0.40),
+            ],
+            "peak": "Peak activity: Today, 7–8 PM",
+            "most": "Most occupied: Table 07 · 89%",
+        }
+
         presets = {
             "Nov 21 – Nov 27, 2026": {
+                "period_caption": "selected week",
+                "comparison_label": "vs previous week",
                 "visits": 1248,
                 "visits_delta": "+12.4%",
                 "occ": 68,
@@ -340,26 +394,38 @@ class SampleDataProvider:
                 "service_delta": "+8.1%",
                 "hourly": [36, 82, 122, 102, 186, 260, 145],
                 "daily": [52, 56, 60, 63, 72, 86, 71],
-                "staff": [276, 222, 198, 168],
+                "staff_rows": [
+                    StaffActivityRow("ST-001", "Ahmed", 276, 2140, 260, "Table 01, 07, 15", "6/6 shifts", 40.0, 18420),
+                    StaffActivityRow("ST-002", "Omar", 222, 1980, 360, "Table 05, 12, 17", "6/6 shifts", 39.0, 16210),
+                    StaffActivityRow("ST-003", "Sara", 198, 1860, 300, "Table 03, 08, 16", "5/6 shifts", 36.0, 14950),
+                    StaffActivityRow("ST-004", "Karim", 168, 1710, 450, "Table 10, 14, 18", "5/6 shifts", 36.0, 13480),
+                ],
+                "table_rows": [
+                    TableAnalyticsRow(8, "Table 08", 86, 51, 42),
+                    TableAnalyticsRow(7, "Table 07", 82, 48, 39),
+                    TableAnalyticsRow(12, "Table 12", 79, 54, 35),
+                    TableAnalyticsRow(1, "Table 01", 74, 46, 34),
+                    TableAnalyticsRow(3, "Table 03", 69, 43, 31),
+                    TableAnalyticsRow(16, "Table 16", 65, 41, 29),
+                ],
+                "heatmap": [
+                    HeatmapPoint(0.24, 0.50, 0.52),
+                    HeatmapPoint(0.37, 0.50, 0.72),
+                    HeatmapPoint(0.52, 0.50, 1.00),
+                    HeatmapPoint(0.67, 0.50, 0.76),
+                    HeatmapPoint(0.84, 0.50, 0.96),
+                    HeatmapPoint(0.87, 0.36, 0.56),
+                    HeatmapPoint(0.87, 0.64, 0.54),
+                    HeatmapPoint(0.14, 0.50, 0.34),
+                ],
                 "peak": "Peak activity: Friday, 7–9 PM",
                 "most": "Most occupied: Table 08 · 86%",
             },
-            "Today (Dec 6, 2026)": {
-                "visits": 194,
-                "visits_delta": "+6.8%",
-                "occ": 71,
-                "occ_delta": "+3.1 pts",
-                "time": 44,
-                "time_delta": "-2 min",
-                "service": 142,
-                "service_delta": "+4.9%",
-                "hourly": [14, 24, 35, 29, 46, 62, 40],
-                "daily": [54, 58, 61, 66, 75, 84, 71],
-                "staff": [44, 38, 33, 27],
-                "peak": "Peak activity: Today, 7–8 PM",
-                "most": "Most occupied: Table 07 · 89%",
-            },
+            "Today (Dec 7, 2026)": today_preset,
+            "Today (Dec 6, 2026)": today_preset,
             "Last 30 Days": {
+                "period_caption": "last 30 days",
+                "comparison_label": "vs previous 30 days",
                 "visits": 5120,
                 "visits_delta": "+15.2%",
                 "occ": 66,
@@ -370,7 +436,30 @@ class SampleDataProvider:
                 "service_delta": "+9.4%",
                 "hourly": [140, 310, 465, 390, 720, 990, 560],
                 "daily": [50, 55, 59, 64, 74, 88, 72],
-                "staff": [1080, 910, 815, 675],
+                "staff_rows": [
+                    StaffActivityRow("ST-001", "Ahmed", 1080, 9120, 1080, "Table 01, 07, 15", "25/26 shifts", 170.0, 76400),
+                    StaffActivityRow("ST-002", "Omar", 910, 8460, 1500, "Table 05, 12, 17", "24/26 shifts", 166.0, 68200),
+                    StaffActivityRow("ST-003", "Sara", 815, 7920, 1320, "Table 03, 08, 16", "23/26 shifts", 154.0, 62100),
+                    StaffActivityRow("ST-004", "Karim", 675, 7380, 1860, "Table 10, 14, 18", "23/26 shifts", 154.0, 55900),
+                ],
+                "table_rows": [
+                    TableAnalyticsRow(8, "Table 08", 84, 52, 176),
+                    TableAnalyticsRow(7, "Table 07", 80, 49, 168),
+                    TableAnalyticsRow(12, "Table 12", 77, 55, 154),
+                    TableAnalyticsRow(1, "Table 01", 73, 47, 148),
+                    TableAnalyticsRow(3, "Table 03", 68, 44, 136),
+                    TableAnalyticsRow(16, "Table 16", 64, 42, 129),
+                ],
+                "heatmap": [
+                    HeatmapPoint(0.25, 0.50, 0.56),
+                    HeatmapPoint(0.39, 0.50, 0.78),
+                    HeatmapPoint(0.54, 0.50, 0.98),
+                    HeatmapPoint(0.69, 0.50, 0.82),
+                    HeatmapPoint(0.85, 0.50, 1.00),
+                    HeatmapPoint(0.87, 0.35, 0.62),
+                    HeatmapPoint(0.87, 0.65, 0.60),
+                    HeatmapPoint(0.15, 0.50, 0.38),
+                ],
                 "peak": "Peak activity: Saturdays, 7–9 PM",
                 "most": "Most occupied: Table 08 · 84%",
             },
@@ -379,33 +468,6 @@ class SampleDataProvider:
 
         hour_labels = ["10 AM", "12 PM", "2 PM", "4 PM", "6 PM", "8 PM", "10 PM"]
         day_labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-
-        heatmap_points = [
-            HeatmapPoint(0.24, 0.50, 0.55),
-            HeatmapPoint(0.36, 0.50, 0.72),
-            HeatmapPoint(0.51, 0.50, 1.00),
-            HeatmapPoint(0.66, 0.50, 0.78),
-            HeatmapPoint(0.82, 0.50, 0.92),
-            HeatmapPoint(0.84, 0.36, 0.55),
-            HeatmapPoint(0.84, 0.64, 0.52),
-            HeatmapPoint(0.14, 0.50, 0.35),
-        ]
-
-        staff_activity = [
-            StaffActivityRow("ST-001", "Ahmed", cfg["staff"][0], 342, 48, "Table 01, 07, 15"),
-            StaffActivityRow("ST-002", "Omar", cfg["staff"][1], 318, 62, "Table 05, 12, 17"),
-            StaffActivityRow("ST-003", "Sara", cfg["staff"][2], 295, 55, "Table 03, 08, 16"),
-            StaffActivityRow("ST-004", "Karim", cfg["staff"][3], 270, 74, "Table 10, 14, 18"),
-        ]
-
-        table_breakdown = [
-            TableAnalyticsRow(8, "Table 08", 86, 51, 14),
-            TableAnalyticsRow(7, "Table 07", 82, 48, 13),
-            TableAnalyticsRow(12, "Table 12", 79, 54, 11),
-            TableAnalyticsRow(1, "Table 01", 74, 46, 12),
-            TableAnalyticsRow(3, "Table 03", 69, 43, 10),
-            TableAnalyticsRow(16, "Table 16", 65, 41, 10),
-        ]
 
         return AnalyticsSnapshot(
             branch_name="Downtown Branch",
@@ -421,9 +483,11 @@ class SampleDataProvider:
             service_visits_delta=cfg["service_delta"],
             hourly_visits=[TimeSeriesPoint(l, float(v)) for l, v in zip(hour_labels, cfg["hourly"])],
             occupancy_by_day=[TimeSeriesPoint(l, float(v)) for l, v in zip(day_labels, cfg["daily"])],
-            heatmap_points=heatmap_points,
-            staff_activity=staff_activity,
-            table_breakdown=table_breakdown,
+            heatmap_points=list(cfg["heatmap"]),
+            staff_activity=list(cfg["staff_rows"]),
+            table_breakdown=list(cfg["table_rows"]),
             peak_activity_summary=cfg["peak"],
             most_occupied_summary=cfg["most"],
+            period_caption=cfg["period_caption"],
+            comparison_label=cfg["comparison_label"],
         )
