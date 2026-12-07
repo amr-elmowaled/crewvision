@@ -28,6 +28,7 @@ class TableState:
     last_staff_name: str | None
     row: int
     col: int
+    occupied_since_label: str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,43 @@ class OverviewSnapshot:
 
     @property
     def awaiting_service_count(self) -> int:
+        return sum(1 for t in self.tables if t.status == TableStatus.NEEDS_ATTENTION)
+
+
+@dataclass(frozen=True)
+class TableActivityEvent:
+    """Single observed event entry in a table's activity timeline."""
+
+    time_label: str
+    description: str
+
+
+@dataclass
+class TablesSnapshot:
+    """Complete view state consumed by TablesPage."""
+
+    branch_name: str
+    is_live: bool
+    current_time_label: str
+    tables: list[TableState]
+    selected_table_id: int
+    activity_log: dict[int, list[TableActivityEvent]] = field(default_factory=dict)
+    occupancy_today: list[TimeSeriesPoint] = field(default_factory=list)
+
+    @property
+    def total_tables(self) -> int:
+        return len(self.tables)
+
+    @property
+    def occupied_count(self) -> int:
+        return sum(1 for t in self.tables if t.status != TableStatus.AVAILABLE)
+
+    @property
+    def available_count(self) -> int:
+        return sum(1 for t in self.tables if t.status == TableStatus.AVAILABLE)
+
+    @property
+    def needs_attention_count(self) -> int:
         return sum(1 for t in self.tables if t.status == TableStatus.NEEDS_ATTENTION)
 
 
@@ -229,6 +267,63 @@ class SampleDataProvider:
             cameras_offline=1,
             active_camera_label="Camera 01",
             selected_table_id=7,
+        )
+
+    @staticmethod
+    def get_tables() -> TablesSnapshot:
+        tables = [
+            TableState(1, "01", 4, 4, TableStatus.OCCUPIED, 46, 3, "Ahmed Hassan", 0, 0, "1:14 PM"),
+            TableState(2, "02", 4, 0, TableStatus.AVAILABLE, 0, None, None, 0, 1),
+            TableState(3, "03", 4, 2, TableStatus.OCCUPIED, 32, 4, "Sara Mostafa", 0, 2, "1:28 PM"),
+            TableState(4, "04", 2, 0, TableStatus.AVAILABLE, 0, None, None, 0, 3),
+            TableState(5, "05", 4, 3, TableStatus.OCCUPIED, 41, 2, "Omar Ali", 0, 4, "1:19 PM"),
+            TableState(6, "06", 4, 0, TableStatus.AVAILABLE, 0, None, None, 0, 5),
+            TableState(7, "07", 4, 4, TableStatus.NEEDS_ATTENTION, 24, 8, "Ahmed Hassan", 1, 0, "1:36 PM"),
+            TableState(8, "08", 4, 2, TableStatus.OCCUPIED, 19, 3, "Sara Mostafa", 1, 1, "1:41 PM"),
+            TableState(9, "09", 4, 0, TableStatus.AVAILABLE, 0, None, None, 1, 2),
+            TableState(10, "10", 4, 0, TableStatus.AVAILABLE, 0, None, None, 1, 3),
+            TableState(11, "11", 2, 0, TableStatus.AVAILABLE, 0, None, None, 1, 4),
+            TableState(12, "12", 4, 4, TableStatus.NEEDS_ATTENTION, 57, 6, "Omar Ali", 1, 5, "1:03 PM"),
+            TableState(13, "13", 4, 0, TableStatus.AVAILABLE, 0, None, None, 2, 0),
+            TableState(14, "14", 4, 3, TableStatus.OCCUPIED, 28, 4, "Karim Adel", 2, 1, "1:32 PM"),
+            TableState(15, "15", 4, 4, TableStatus.OCCUPIED, 22, 5, "Ahmed Hassan", 2, 2, "1:38 PM"),
+            TableState(16, "16", 4, 3, TableStatus.OCCUPIED, 39, 2, "Sara Mostafa", 2, 3, "1:21 PM"),
+            TableState(17, "17", 4, 0, TableStatus.AVAILABLE, 0, None, None, 2, 4),
+            TableState(18, "18", 4, 3, TableStatus.OCCUPIED, 31, 4, "Karim Adel", 2, 5, "1:29 PM"),
+        ]
+
+        activity_log = {
+            7: [
+                TableActivityEvent("1:36 PM", "Guests seated"),
+                TableActivityEvent("1:40 PM", "Staff visit observed"),
+                TableActivityEvent("1:52 PM", "Staff visit observed"),
+            ],
+            12: [
+                TableActivityEvent("1:03 PM", "Guests seated"),
+                TableActivityEvent("1:11 PM", "Staff visit observed"),
+                TableActivityEvent("1:54 PM", "Staff visit observed"),
+            ],
+            1: [
+                TableActivityEvent("1:14 PM", "Guests seated"),
+                TableActivityEvent("1:25 PM", "Staff visit observed"),
+                TableActivityEvent("1:57 PM", "Staff visit observed"),
+            ],
+        }
+
+        hours = ["10 AM", "11 AM", "12 PM", "1 PM", "2 PM"]
+        occupancy_values = [6.0, 8.0, 9.0, 9.0, 10.0]
+        occupancy_today = [
+            TimeSeriesPoint(lbl, val) for lbl, val in zip(hours, occupancy_values)
+        ]
+
+        return TablesSnapshot(
+            branch_name="Downtown Branch",
+            is_live=True,
+            current_time_label="2:00 PM",
+            tables=tables,
+            selected_table_id=7,
+            activity_log=activity_log,
+            occupancy_today=occupancy_today,
         )
 
     @staticmethod

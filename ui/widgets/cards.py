@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ui.data_models import TableState, TableStatus
 from ui.theme import Colors, paint_vector_icon
 
 
@@ -332,6 +333,135 @@ class FlowLayout(QLayout):
             line_height = max(line_height, hint.height())
 
         return y + line_height - rect.y() + bottom
+
+
+class PillToggleButton(QPushButton):
+    """Checkable pill button used for filter chips and segmented view toggles."""
+
+    def __init__(
+        self,
+        text: str,
+        variant: str = "chip",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(text, parent)
+        self._variant = variant
+        self.setCheckable(True)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.setFlat(True)
+        self.toggled.connect(self._refresh_style)
+        self._refresh_style(self.isChecked())
+
+    def _refresh_style(self, checked: bool) -> None:
+        if self._variant == "segment":
+            if checked:
+                bg, fg, border = Colors.TEXT_PRIMARY, "#FFFFFF", Colors.TEXT_PRIMARY
+            else:
+                bg, fg, border = Colors.BG_SURFACE, Colors.TEXT_SECONDARY, Colors.BORDER
+            radius = 8
+            padding = "6px 12px"
+        else:
+            if checked:
+                bg, fg, border = Colors.TEAL_LIGHT, Colors.TEAL_TEXT, Colors.TEAL_BORDER
+            else:
+                bg, fg, border = Colors.BG_SURFACE, Colors.TEXT_SECONDARY, Colors.BORDER
+            radius = 16
+            padding = "6px 14px"
+
+        self.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {bg};
+                color: {fg};
+                border: 1px solid {border};
+                border-radius: {radius}px;
+                padding: {padding};
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                border-color: {Colors.BORDER_STRONG if not checked else border};
+            }}
+            """
+        )
+
+
+class TableTileButton(CardFrame):
+    """Clickable grid tile summarizing a single table's live status."""
+
+    clicked = pyqtSignal(int)
+
+    def __init__(self, table: TableState, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._table_id = table.table_id
+        self._selected = False
+        self.setMinimumHeight(92)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(6)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        top_row.addWidget(IconBadge("tables", Colors.TEXT_SECONDARY, Colors.BG_CANVAS, size=26))
+
+        title = QLabel(f"Table {table.label}")
+        title.setStyleSheet(
+            f"color: {Colors.TEXT_PRIMARY}; font-size: 13px; font-weight: 700; border: none; background: transparent;"
+        )
+        top_row.addWidget(title)
+        top_row.addStretch(1)
+        root.addLayout(top_row)
+
+        badge_text, badge_bg, badge_fg = {
+            TableStatus.OCCUPIED: ("Occupied", Colors.TEAL_LIGHT, Colors.TEAL_TEXT),
+            TableStatus.AVAILABLE: ("Available", Colors.BG_CANVAS, Colors.TEXT_SECONDARY),
+            TableStatus.NEEDS_ATTENTION: ("Needs Attention", Colors.AMBER_LIGHT, Colors.AMBER_TEXT),
+        }[table.status]
+        status_badge = QLabel(badge_text)
+        status_badge.setStyleSheet(
+            f"background-color: {badge_bg}; color: {badge_fg}; border-radius: 6px; "
+            "padding: 2px 8px; font-size: 10px; font-weight: 600; border: none;"
+        )
+        status_badge.setFixedWidth(status_badge.sizeHint().width())
+        root.addWidget(status_badge, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        if table.status == TableStatus.AVAILABLE:
+            detail_text = f"{table.seats} seats"
+        else:
+            detail_text = f"{table.guests} / {table.seats} guests · {table.occupied_minutes} min"
+        detail = QLabel(detail_text)
+        detail.setStyleSheet(
+            f"color: {Colors.TEXT_MUTED}; font-size: 11px; border: none; background: transparent;"
+        )
+        root.addWidget(detail)
+
+        self._set_border(False, table.status)
+
+    def _set_border(self, selected: bool, status: TableStatus) -> None:
+        self._selected = selected
+        if selected:
+            border_color = Colors.TEAL
+            border_width = 2
+        elif status == TableStatus.NEEDS_ATTENTION:
+            border_color = Colors.AMBER_BORDER
+            border_width = 1
+        else:
+            border_color = Colors.BORDER
+            border_width = 1
+        self.setStyleSheet(
+            f"QFrame#CardFrame {{ background-color: {Colors.BG_SURFACE}; "
+            f"border: {border_width}px solid {border_color}; border-radius: 12px; }}"
+        )
+
+    def set_selected(self, selected: bool, status: TableStatus) -> None:
+        self._set_border(selected, status)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self._table_id)
+        super().mouseReleaseEvent(event)
 
 
 def relayout_kpi_grid(grid, cards: tuple[QWidget, ...], compact: bool) -> None:
