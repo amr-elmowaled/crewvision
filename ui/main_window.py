@@ -5,6 +5,7 @@ from __future__ import annotations
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QHBoxLayout, QMainWindow, QStackedWidget, QWidget
 
+from ui.pages.analytics_page import AnalyticsPage
 from ui.pages.overview_page import OverviewPage
 from ui.pages.placeholder_page import PlaceholderPage
 from ui.pages.tables_page import TablesPage
@@ -108,6 +109,9 @@ class CrewVisionMainWindow(QMainWindow):
         tables_page = TablesPage()
         tables_page.navigate_requested.connect(self.navigate_to)
 
+        analytics_page = AnalyticsPage()
+        analytics_page.navigate_requested.connect(self.navigate_to)
+
         defaults = {
             "overview": overview_page,
             "live_view": PlaceholderPage(
@@ -123,12 +127,7 @@ class CrewVisionMainWindow(QMainWindow):
                 "Abdullah Lababidi",
                 "staff",
             ),
-            "analytics": PlaceholderPage(
-                "Analytics",
-                "Understand activity across your restaurant",
-                "Ahmed Belal",
-                "analytics",
-            ),
+            "analytics": analytics_page,
             "settings": PlaceholderPage(
                 "Settings",
                 "Camera configuration, homography calibration, and system preferences",
