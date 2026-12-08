@@ -429,4 +429,3 @@ def _local_id_factory() -> Callable[[], int]:
         return next_id
 
     return allocate
-
