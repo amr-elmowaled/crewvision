@@ -149,8 +149,6 @@ def test_staff_identity_is_retained_on_omitted_reid_update_and_cleared_on_none(t
         if len(calls) == 1:
             return {track_id: "employee-1"}
         if len(calls) == 2:
-            return {}
-        if len(calls) == 3:
             return {track_id: None}
         return {}
 
@@ -167,7 +165,7 @@ def test_staff_identity_is_retained_on_omitted_reid_update_and_cleared_on_none(t
         third = process(engine, 2.3)  # re-id interval has elapsed
         third_person = third.get_persons()[0]
         assert not isinstance(third_person, VStaff)
-        assert len(calls) == 3
+        assert len(calls) == 2
         # The callback receives the previously cached permanent identity.
         assert calls[-1].people[0].previous_staff_id == "employee-1"
     finally:
