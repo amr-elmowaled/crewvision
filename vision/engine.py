@@ -347,7 +347,7 @@ class VisionEngine:
                     if self._config.get("model_path")
                     else None
                 ),
-                confidence_threshold=self._tracking_high_threshold,
+                confidence_threshold=self._tracking_low_threshold,
                 person_class_id=int(self._config.get("person_class_id", 1)),
                 person_class_name=str(self._config.get("person_class_name", "person")),
                 device=str(self._config.get("device", "cuda")),

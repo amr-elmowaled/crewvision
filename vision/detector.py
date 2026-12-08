@@ -93,10 +93,11 @@ class RFDetrNanoDetector:
             confidences = np.asarray(confidence_value, dtype=float).reshape(-1)
 
         class_id_value = getattr(output, "class_id", None)
-        if class_id_value is None:
-            class_ids = np.zeros(len(boxes), dtype=int)
-        else:
-            class_ids = np.asarray(class_id_value, dtype=int).reshape(-1)
+        class_ids = (
+            None
+            if class_id_value is None
+            else np.asarray(class_id_value, dtype=int).reshape(-1)
+        )
 
         extra_data = getattr(output, "data", None) or {}
         class_names_value = None
@@ -120,7 +121,11 @@ class RFDetrNanoDetector:
                     class_name = ""
                 if class_name and class_name != self.person_class_name:
                     continue
-            elif len(class_ids) and class_ids[index] != self.person_class_id:
+            elif (
+                class_ids is not None
+                and index < len(class_ids)
+                and class_ids[index] != self.person_class_id
+            ):
                 continue
 
             bbox = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
