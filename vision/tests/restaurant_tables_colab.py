@@ -342,8 +342,8 @@ def run(args):
             "Person detection and scene/callback integration only. No OSNet identity "
             "accuracy or occupied/empty accuracy is claimed. Table annotations supply "
             "static regions; occupancy is delegated. Independent images are reset, not "
-            "presented as a temporal tracking benchmark. CPU timings are not deployment "
-            "GPU throughput."
+            "presented as a temporal tracking benchmark. Offline timings are not "
+            "deployment-GPU throughput."
         ),
     }
     output = Path(args.output)
