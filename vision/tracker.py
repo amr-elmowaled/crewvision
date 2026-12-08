@@ -247,11 +247,9 @@ class ZoneTracker:
         self.min_hits = int(min_hits)
         self._tracks: list[_Track] = []
         self._last_timestamp: Optional[float] = None
-        self._remove_tentative: set[int] = set()
 
     def reset(self) -> None:
         self._tracks.clear()
-        self._remove_tentative.clear()
         self._last_timestamp = None
 
     @property

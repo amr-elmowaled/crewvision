@@ -130,17 +130,6 @@ def test_staff_crop_and_occupancy_handoffs_receive_required_data(tmp_path):
 
 
 def test_staff_identity_is_retained_on_omitted_reid_update_and_cleared_on_none(tmp_path):
-    decisions = iter([{0: "employee-1"}, {}, None])
-
-    def identify_staff(request):
-        decision = next(decisions, {})
-        if decision is None:
-            return {request.people[0].track_id: None}
-        if decision == {0: "employee-1"}:
-            return {request.people[0].track_id: "employee-1"}
-        return decision
-
-    # Use a simpler explicitly scripted callback keyed by number of calls.
     calls = []
 
     def scripted(request):
@@ -152,7 +141,6 @@ def test_staff_identity_is_retained_on_omitted_reid_update_and_cleared_on_none(t
             return {track_id: None}
         return {}
 
-    del decisions, identify_staff
     engine = make_engine(tmp_path, FakeDetector(), identify_staff=scripted)
     try:
         process(engine, 1.0)
