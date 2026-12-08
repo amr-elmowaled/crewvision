@@ -37,7 +37,7 @@ class RFDetrNanoDetector:
         *,
         model_path: Optional[str] = None,
         confidence_threshold: float = 0.5,
-        person_class_id: int = 0,
+        person_class_id: int = 1,
         person_class_name: str = "person",
         device: str = "cuda",
         model: Optional[object] = None,

@@ -22,7 +22,7 @@
     "password": "password",
     "model_path": null,
     "device": "cuda",
-    "person_class_id": 0,
+    "person_class_id": 1,
     "person_class_name": "person",
     "target_fps": 5.0,
     "tracking_low_threshold": 0.1,

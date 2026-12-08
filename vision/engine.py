@@ -73,7 +73,7 @@ class _IdentityCache:
 @dataclass
 class _ZoneState:
     zone_id: Hashable
-    stream: str
+    stream: str | int
     frame_region: tuple[float, float, float, float]
     tables: tuple[TableRegion, ...] = ()
     tracker: ZoneTracker = field(init=False)
@@ -197,14 +197,17 @@ def _read_config(config_path: str | os.PathLike[str]) -> dict[str, object]:
     return value
 
 
-def _stream_url(zone: Mapping[str, object], config: Mapping[str, object]) -> str:
-    stream = str(zone.get("stream") or "").strip()
+def _stream_url(zone: Mapping[str, object], config: Mapping[str, object]) -> str | int:
+    raw_stream = zone.get("stream")
+    if isinstance(raw_stream, int) and not isinstance(raw_stream, bool):
+        return raw_stream
+    stream = str(raw_stream if raw_stream is not None else "").strip()
     if not stream:
         raise ValueError(f"zone {zone.get('zone_id')!r} requires stream")
     if stream.lower().startswith(_SUPPORTED_SCHEMES):
         return stream
     if stream.isdigit():
-        return stream
+        return int(stream)
 
     camera_ip = str(zone.get("camera_ip") or "").strip()
     if not camera_ip:
@@ -345,7 +348,7 @@ class VisionEngine:
                     else None
                 ),
                 confidence_threshold=self._tracking_high_threshold,
-                person_class_id=int(self._config.get("person_class_id", 0)),
+                person_class_id=int(self._config.get("person_class_id", 1)),
                 person_class_name=str(self._config.get("person_class_name", "person")),
                 device=str(self._config.get("device", "cuda")),
             )
@@ -559,8 +562,11 @@ class VisionEngine:
                 capture.release()
 
     @staticmethod
-    def _open_capture(stream: str) -> Optional[cv2.VideoCapture]:
-        cap = cv2.VideoCapture(stream, cv2.CAP_FFMPEG)
+    def _open_capture(stream: str | int) -> Optional[cv2.VideoCapture]:
+        if isinstance(stream, int):
+            cap = cv2.VideoCapture(stream)
+        else:
+            cap = cv2.VideoCapture(stream, cv2.CAP_FFMPEG)
         # Ask OpenCV/FFmpeg not to retain a queue of obsolete RTSP frames.
         try:
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
