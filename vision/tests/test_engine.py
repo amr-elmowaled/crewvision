@@ -1,6 +1,8 @@
 import asyncio
+import contextlib
 import json
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +12,7 @@ VISION_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(VISION_DIR))
 
 from contracts import Detection  # noqa: E402
-from engine import VisionEngine, _PendingFrame  # noqa: E402
+from engine import _SHUTDOWN_SENTINEL, VisionEngine, _PendingFrame  # noqa: E402
 from vision_objects import Scene, VStaff, VTable  # noqa: E402
 
 
@@ -51,9 +53,10 @@ def make_config(tmp_path, **overrides):
     return path
 
 
-def make_engine(tmp_path, detector, **callbacks):
+def make_engine(tmp_path, detector, buffer_limit=500, **callbacks):
     return VisionEngine(
         make_config(tmp_path),
+        buffer_limit=buffer_limit,
         detector=detector,
         identify_staff=callbacks.get("identify_staff", lambda request: {}),
         detect_table_occupancy=callbacks.get("detect_table_occupancy", lambda request: {}),
@@ -172,22 +175,69 @@ def test_tables_are_always_emitted_and_bad_occupants_are_not_emitted(tmp_path):
         engine.close()
 
 
-def test_queue_drops_oldest_when_full(tmp_path):
-    engine = make_engine(tmp_path, FakeDetector())
-    engine.close()
-    engine._closed = False  # only test the synchronous queue helper
-    engine._stop.clear()
-    engine.buffer_limit = 3
-    engine.scenes_queue = asyncio_queue = __import__("queue").Queue(maxsize=3)
-    del asyncio_queue
+async def test_queue_bridge_drops_oldest_and_bounds_preloop_scenes(tmp_path):
+    engine = VisionEngine(
+        make_config(tmp_path),
+        detector=FakeDetector(),
+        buffer_limit=3,
+    )
 
+    # Emitted before create_stream() binds an event loop: the fallback queue
+    # must be bounded and must drop old scenes rather than grow without limit.
     for index in range(5):
         engine._emit(Scene("zone", float(index), []))
 
-    remaining = [engine.scenes_queue.get_nowait().get_timestamp() for _ in range(3)]
+    engine._register_scene_loop(asyncio.get_running_loop())
+    assert engine.scenes_queue.qsize() == 3
+
+    remaining = [
+        engine.scenes_queue.get_nowait().get_timestamp() for _ in range(3)
+    ]
     assert remaining == [2.0, 3.0, 4.0]
     assert engine.get_buffer_capacity() == 3
+
     engine.close()
+    await asyncio.sleep(0)
+    assert engine.scenes_queue.get_nowait() is _SHUTDOWN_SENTINEL
+
+
+async def test_scene_emitted_from_worker_thread_reaches_async_queue(tmp_path):
+    engine = make_engine(tmp_path, FakeDetector(), buffer_limit=5)
+    engine._register_scene_loop(asyncio.get_running_loop())
+
+    producer = threading.Thread(
+        target=lambda: engine._emit(Scene("zone", 7.0, []))
+    )
+    producer.start()
+    producer.join()
+
+    scene = await asyncio.wait_for(engine.scenes_queue.get(), timeout=0.5)
+    assert scene.get_timestamp() == 7.0
+    assert engine.scenes_queue.qsize() == 0
+
+    engine.close()
+    await asyncio.sleep(0)
+    assert engine.scenes_queue.get_nowait() is _SHUTDOWN_SENTINEL
+
+
+async def test_cancelled_queue_getter_does_not_consume_or_hide_scene(tmp_path):
+    engine = make_engine(tmp_path, FakeDetector(), buffer_limit=5)
+    engine._register_scene_loop(asyncio.get_running_loop())
+
+    cancelled_getter = asyncio.create_task(engine.scenes_queue.get())
+    await asyncio.sleep(0)
+    cancelled_getter.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await cancelled_getter
+
+    engine._emit(Scene("zone", 11.0, []))
+    await asyncio.sleep(0)
+
+    scene = await asyncio.wait_for(engine.scenes_queue.get(), timeout=0.5)
+    assert scene.get_timestamp() == 11.0
+    engine.close()
+    await asyncio.sleep(0)
+    assert engine.scenes_queue.get_nowait() is _SHUTDOWN_SENTINEL
 
 
 def test_pause_resume_and_close_are_idempotent(tmp_path):

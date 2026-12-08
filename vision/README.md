@@ -6,6 +6,11 @@ emitted at no more than **5 FPS per zone**; `target_fps` can lower but not
 raise this limit. The bounded scene queue discards the oldest scene when an
 application consumer falls behind.
 
+Scene delivery is a bounded `asyncio.Queue`. Engine worker threads never touch
+it directly; they hand enqueue work to its owning event loop with
+`call_soon_threadsafe`, and the app consumer uses ordinary `await queue.get()`.
+No consumer-side polling loop is used.
+
 ## Pipeline
 
 1. One capture thread per configured zone opens the RTSP/stream source,

@@ -7,15 +7,16 @@ fairly, runs per-zone CPU tracking, and performs the two external handoffs.
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
 import logging
 import math
 import os
-import queue
 import threading
 import time
 import urllib.parse
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Hashable, Mapping, Optional, Sequence
@@ -293,7 +294,13 @@ class VisionEngine:
 
         self.config_path = Path(config_path)
         self.buffer_limit = buffer_limit
-        self.scenes_queue: queue.Queue[Scene | object] = queue.Queue(maxsize=buffer_limit)
+        self.scenes_queue: asyncio.Queue[Scene | object] = asyncio.Queue(
+            maxsize=buffer_limit
+        )
+        self._scene_queue_lock = threading.RLock()
+        self._scene_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._preloop_scenes: deque[Scene | object] = deque()
+        self._scheduled_scene_enqueues = 0
 
         self._config = _read_config(config_path)
         self._identify_staff = identify_staff
@@ -462,18 +469,12 @@ class VisionEngine:
 
         if self._closed:
             return
+
+        self._register_scene_loop(asyncio.get_running_loop())
         self.start()
+
         while not self._stop.is_set():
-            try:
-                scene = self.scenes_queue.get_nowait()
-            except queue.Empty:
-                if self._stop.is_set():
-                    break
-                # Polling avoids cancellation races inherent in cancelling a
-                # blocking queue.get running in asyncio.to_thread. No background
-                # reader can consume a scene after this async consumer leaves.
-                await _asyncio_sleep(0.01)
-                continue
+            scene = await self.scenes_queue.get()
             if scene is _SHUTDOWN_SENTINEL:
                 break
             yield scene
@@ -496,21 +497,80 @@ class VisionEngine:
         self._unpaused.set()
 
     def get_buffer_capacity(self) -> int:
-        """Return remaining bounded scene-queue capacity."""
+        """Return remaining bounded scene-queue capacity.
 
-        return self.buffer_limit - self.scenes_queue.qsize()
+        Scenes can be in three places: the async queue, callback jobs that are
+        already scheduled for the event loop but have not run yet, and the
+        pre-loop fallback used when ``start()`` runs before ``create_stream()``.
+        """
+
+        with self._scene_queue_lock:
+            pending_scenes = (
+                self.scenes_queue.qsize()
+                + self._scheduled_scene_enqueues
+                + len(self._preloop_scenes)
+            )
+        return max(0, self.buffer_limit - pending_scenes)
+
+    def _register_scene_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Bind the producer-to-consumer bridge to an asyncio event loop."""
+
+        with self._scene_queue_lock:
+            if self._scene_loop is not None and self._scene_loop is not loop:
+                raise RuntimeError(
+                    "VisionEngine scene streaming is bound to one event loop"
+                )
+            self._scene_loop = loop
+            buffered_scenes = tuple(self._preloop_scenes)
+            self._preloop_scenes.clear()
+
+        # This method is called from the event loop that owns the queue, so
+        # drained items can be inserted directly without another hop.
+        for buffered_scene in buffered_scenes:
+            self._enqueue_scene_on_loop(buffered_scene)
 
     def _emit(self, item: Scene | object) -> None:
-        while True:
-            try:
-                self.scenes_queue.put_nowait(item)
-                return
-            except queue.Full:
+        """Enqueue a scene or sentinel from an engine worker thread.
+
+        ``asyncio.Queue`` is not thread-safe, so enqueues are scheduled on its
+        owning event loop with ``call_soon_threadsafe``. If the loop is not yet
+        available, scenes are stored in a bounded fallback until it is.
+        """
+
+        with self._scene_queue_lock:
+            loop = self._scene_loop
+            if loop is not None and loop.is_closed():
+                self._scene_loop = None
+                loop = None
+
+            if loop is not None:
+                self._scheduled_scene_enqueues += 1
                 try:
-                    self.scenes_queue.get_nowait()
-                except queue.Empty:
-                    # A consumer may have made space between put and get.
-                    continue
+                    loop.call_soon_threadsafe(self._enqueue_scene_on_loop, item)
+                    return
+                except RuntimeError:
+                    # The loop closed between the check and the callback.
+                    self._scheduled_scene_enqueues -= 1
+                    self._scene_loop = None
+
+            if len(self._preloop_scenes) >= self.buffer_limit:
+                self._preloop_scenes.popleft()
+            self._preloop_scenes.append(item)
+
+    def _enqueue_scene_on_loop(self, item: Scene | object) -> None:
+        """Insert a scene on the event loop, dropping the oldest when full."""
+
+        while self.scenes_queue.full():
+            try:
+                self.scenes_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+        self.scenes_queue.put_nowait(item)
+        with self._scene_queue_lock:
+            self._scheduled_scene_enqueues = max(
+                0, self._scheduled_scene_enqueues - 1
+            )
 
     def _capture_zone(self, zone: _ZoneState) -> None:
         capture: Optional[cv2.VideoCapture] = None
@@ -860,9 +920,3 @@ def _vision_geometry(
 ) -> tuple[list[float], list[float]]:
     x1, y1, x2, y2 = _clip_box(bbox, frame_width, frame_height)
     return [x1, y1], [max(0.0, x2 - x1), max(0.0, y2 - y1)]
-
-
-async def _asyncio_sleep(seconds: float) -> None:
-    import asyncio
-
-    await asyncio.sleep(seconds)
