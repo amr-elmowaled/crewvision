@@ -85,6 +85,8 @@ def test_staff_crop_and_occupancy_handoffs_receive_required_data(tmp_path):
 
     def detect_table_occupancy(request):
         occupancy_requests.append(request)
+        if not request.people:
+            return {}
         return {"table-1": [request.people[0].track_id], "unknown": [999]}
 
     engine = make_engine(
@@ -162,7 +164,7 @@ def test_staff_identity_is_retained_on_omitted_reid_update_and_cleared_on_none(t
         second = process(engine, 1.4)  # no re-id call at this timestamp
         assert isinstance(second.get_persons()[0], VStaff)
 
-        third = process(engine, 1.5)  # re-id interval has elapsed
+        third = process(engine, 2.3)  # re-id interval has elapsed
         third_person = third.get_persons()[0]
         assert not isinstance(third_person, VStaff)
         assert len(calls) == 3
