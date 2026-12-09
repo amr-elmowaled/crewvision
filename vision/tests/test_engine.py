@@ -58,6 +58,7 @@ def make_engine(tmp_path, detector, buffer_limit=500, **callbacks):
         make_config(tmp_path),
         buffer_limit=buffer_limit,
         detector=detector,
+        detect_table_people=callbacks.get("detect_table_people", lambda request: {}),
         identify_staff=callbacks.get("identify_staff", lambda request: {}),
         detect_table_occupancy=callbacks.get("detect_table_occupancy", lambda request: {}),
     )
@@ -71,6 +72,110 @@ def process(engine, timestamp, image=None):
     zone = engine._zones[0]
     pending = _PendingFrame(frame=image if image is not None else frame(), timestamp=timestamp, sequence=1)
     return engine._process_zone(zone, pending)
+
+
+def test_table_crop_callback_local_boxes_are_reconciled_with_general_detector(tmp_path):
+    crop_requests = []
+
+    def detect_table_people(request):
+        crop_requests.append(request)
+        assert request.frame_color == "BGR"
+        assert not request.frame.flags.writeable
+        assert [crop.table_id for crop in request.crops] == ["table-1", "table-2"]
+        assert request.crops[0].coordinates == (0.0, 0.0)
+        assert request.crops[0].dimensions == (50.0, 50.0)
+        assert request.crops[0].image.shape == (50, 50, 3)
+        assert not request.crops[0].image.flags.writeable
+        assert request.crops[1].coordinates == (50.0, 50.0)
+        return {
+            "table-1": [Detection((10.0, 10.0, 30.0, 50.0), 0.9)],
+            "unknown-table": [Detection((0.0, 0.0, 5.0, 5.0), 0.9)],
+        }
+
+    engine = make_engine(
+        tmp_path,
+        FakeDetector(),
+        detect_table_people=detect_table_people,
+    )
+    try:
+        process(engine, 1.0)
+        scene = process(engine, 1.2)
+
+        assert crop_requests
+        assert len(scene.get_persons()) == 1
+        assert len(engine._zones[0].tracker.known_track_ids) == 1
+    finally:
+        engine.close()
+
+
+def test_expanded_table_detection_region_translates_crop_local_boxes(tmp_path):
+    class EmptyDetector:
+        def detect(self, frame_bgr):
+            return []
+
+    def detect_table_people(request):
+        assert len(request.crops) == 1
+        crop = request.crops[0]
+        assert crop.coordinates == (10.0, 10.0)
+        assert crop.dimensions == (50.0, 50.0)
+        assert crop.image.shape == (50, 50, 3)
+        return {"table-1": [Detection((5.0, 6.0, 15.0, 26.0), 0.9)]}
+
+    config_path = make_config(
+        tmp_path,
+        zones=[
+            {
+                "zone_id": "zone-a",
+                "stream": "stream1",
+                "frame_region": [0, 0, 100, 100],
+                "tables": [
+                    {
+                        "table_id": "table-1",
+                        "region": [40, 40, 20, 20],
+                        "detection_region": [10, 10, 50, 50],
+                    }
+                ],
+            }
+        ],
+        min_hits=1,
+    )
+    engine = VisionEngine(
+        config_path,
+        detector=EmptyDetector(),
+        detect_table_people=detect_table_people,
+        identify_staff=lambda request: {},
+        detect_table_occupancy=lambda request: {},
+    )
+    try:
+        scene = process(engine, 1.0)
+        person = scene.get_persons()[0]
+        assert person.get_coordinates() == [15.0, 16.0]
+        assert person.get_dimensions() == [10.0, 20.0]
+    finally:
+        engine.close()
+
+
+def test_current_occupant_track_is_emitted_for_only_one_table(tmp_path):
+    def detect_table_occupancy(request):
+        if not request.people:
+            return {}
+        track_id = request.people[0].track_id
+        return {"table-1": [track_id], "table-2": [track_id], "table-1-copy": [track_id]}
+
+    engine = make_engine(
+        tmp_path,
+        FakeDetector(),
+        detect_table_occupancy=detect_table_occupancy,
+    )
+    try:
+        process(engine, 1.0)
+        scene = process(engine, 1.2)
+        tables = {table.get_id(): table for table in scene.get_tables()}
+
+        assert len(tables["table-1"].get_occupants()) == 1
+        assert tables["table-2"].get_occupants() == ()
+    finally:
+        engine.close()
 
 
 def test_staff_crop_and_occupancy_handoffs_receive_required_data(tmp_path):

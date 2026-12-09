@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Optional
+from typing import Callable, Hashable, Iterable, Mapping, Optional
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -131,6 +131,8 @@ class _Track:
     hit_count: int = 1
     missed: int = 0
     last_observed: BBoxXYXY = (0.0, 0.0, 0.0, 0.0)
+    last_source: str = "unknown"
+    last_table_id: Optional[Hashable] = None
 
     def __post_init__(self) -> None:
         if self.last_observed == (0.0, 0.0, 0.0, 0.0):
@@ -148,6 +150,8 @@ class TrackMatch:
     last_seen: float
     hit_count: int
     track_age: float
+    source: str = "unknown"
+    table_id: Optional[Hashable] = None
 
 
 def _motion_cost(track: _Track, detection_box: BBoxXYXY, matching_threshold: float) -> float:
@@ -210,6 +214,135 @@ def _associate(
     return matches, unmatched_tracks, unmatched_detections
 
 
+def _intersection_area(a: BBoxXYXY, b: BBoxXYXY) -> float:
+    return max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(
+        0.0, min(a[3], b[3]) - max(a[1], b[1])
+    )
+
+
+def _near_region(box: BBoxXYXY, region: BBoxXYXY, margin: float) -> bool:
+    x1, y1, x2, y2 = region
+    margin_x = max(0.0, x2 - x1) * margin
+    margin_y = max(0.0, y2 - y1) * margin
+    expanded = (x1 - margin_x, y1 - margin_y, x2 + margin_x, y2 + margin_y)
+    return _intersection_area(box, expanded) > EPS
+
+
+def _transition_cost(
+    track: _Track,
+    detection: Detection,
+    timestamp: float,
+    *,
+    matching_threshold: float,
+    max_seconds: float,
+    regions: Mapping[Hashable, BBoxXYXY],
+    region_margin: float,
+) -> float:
+    """Restricted standing/seated source-handoff cost.
+
+    This pass is deliberately unavailable to ordinary same-source detections.
+    A crop/general source change and a shared nearby table region are required,
+    which avoids globally relaxing association in crowded dining areas.
+    """
+
+    if detection.source == track.last_source:
+        return INF
+    region_id = detection.table_id if detection.table_id is not None else track.last_table_id
+    if region_id is None:
+        return INF
+    if (
+        detection.table_id is not None
+        and track.last_table_id is not None
+        and detection.table_id != track.last_table_id
+    ):
+        return INF
+    region = regions.get(region_id)
+    if region is None or timestamp - track.last_seen > max_seconds:
+        return INF
+    if not _near_region(track.last_observed, region, region_margin):
+        return INF
+    if not _near_region(detection.bbox, region, region_margin):
+        return INF
+
+    predicted = track.kf.predicted_bbox
+    overlap = _iou(detection.bbox, predicted)
+    intersection = _intersection_area(detection.bbox, predicted)
+    det_w, det_h = _size(detection.bbox)
+    pred_w, pred_h = _size(predicted)
+    smaller_area = max(EPS, min(det_w * det_h, pred_w * pred_h))
+    containment = intersection / smaller_area
+
+    det_cx, det_cy = _center(detection.bbox)
+    pred_cx, pred_cy = _center(predicted)
+    horizontal_distance = abs(det_cx - pred_cx)
+    horizontal_limit = max(10.0, 1.5 * max(det_w, pred_w))
+    if horizontal_distance > horizontal_limit:
+        return INF
+
+    distance = math.hypot(det_cx - pred_cx, det_cy - pred_cy)
+    diagonal = max(1.0, math.hypot(pred_w, pred_h), math.hypot(det_w, det_h))
+    center_norm = distance / diagonal
+    center_limit = 1.25
+    if center_norm > center_limit:
+        return INF
+
+    cost = (
+        0.25 * (1.0 - overlap)
+        + 0.25 * (1.0 - min(1.0, containment))
+        + 0.30 * min(1.0, center_norm / center_limit)
+        + 0.20 * min(1.0, horizontal_distance / horizontal_limit)
+    )
+    return cost if cost <= matching_threshold else INF
+
+
+def _associate_transitions(
+    tracks: list[_Track],
+    track_indices: list[int],
+    detections: list[Detection],
+    detection_indices: list[int],
+    timestamp: float,
+    *,
+    matching_threshold: float,
+    max_seconds: float,
+    regions: Mapping[Hashable, BBoxXYXY],
+    region_margin: float,
+) -> tuple[list[tuple[int, int]], list[int], list[int]]:
+    """One-to-one recovery for unmatched crop/general source transitions."""
+
+    if not track_indices or not detection_indices:
+        return [], list(track_indices), list(detection_indices)
+    costs = np.full((len(track_indices), len(detection_indices)), INF, dtype=float)
+    for row, track_index in enumerate(track_indices):
+        for column, detection_index in enumerate(detection_indices):
+            costs[row, column] = _transition_cost(
+                tracks[track_index],
+                detections[detection_index],
+                timestamp,
+                matching_threshold=matching_threshold,
+                max_seconds=max_seconds,
+                regions=regions,
+                region_margin=region_margin,
+            )
+
+    rows, columns = linear_sum_assignment(costs)
+    matches: list[tuple[int, int]] = []
+    matched_tracks: set[int] = set()
+    matched_detections: set[int] = set()
+    for row, column in zip(rows, columns):
+        if costs[row, column] >= INF / 2.0 or not math.isfinite(costs[row, column]):
+            continue
+        track_index = track_indices[int(row)]
+        detection_index = detection_indices[int(column)]
+        matches.append((track_index, detection_index))
+        matched_tracks.add(track_index)
+        matched_detections.add(detection_index)
+    unmatched_tracks = [index for index in track_indices if index not in matched_tracks]
+    unmatched_detections = [
+        index for index in detection_indices if index not in matched_detections
+    ]
+    return matches, unmatched_tracks, unmatched_detections
+
+
 class ZoneTracker:
     """Independent ByteTrack-style tracker for one camera zone.
 
@@ -229,6 +362,10 @@ class ZoneTracker:
         matching_threshold: float = 0.65,
         lost_seconds: float = 1.5,
         min_hits: int = 2,
+        transition_matching_threshold: float = 0.75,
+        transition_max_seconds: Optional[float] = None,
+        transition_region_margin: float = 0.5,
+        transition_regions: Optional[Mapping[Hashable, BBoxXYXY]] = None,
     ) -> None:
         if not 0.0 <= low_threshold <= high_threshold <= 1.0:
             raise ValueError("require 0 <= low_threshold <= high_threshold <= 1")
@@ -238,6 +375,21 @@ class ZoneTracker:
             raise ValueError("matching_threshold must be positive")
         if min_hits < 1:
             raise ValueError("min_hits must be at least one")
+        if not math.isfinite(transition_matching_threshold) or transition_matching_threshold <= 0.0:
+            raise ValueError("transition_matching_threshold must be positive and finite")
+        effective_transition_max_seconds = (
+            float(lost_seconds)
+            if transition_max_seconds is None
+            else float(transition_max_seconds)
+        )
+        if (
+            not math.isfinite(effective_transition_max_seconds)
+            or effective_transition_max_seconds < 0.0
+            or effective_transition_max_seconds > lost_seconds
+        ):
+            raise ValueError("transition_max_seconds must be between zero and lost_seconds")
+        if not math.isfinite(transition_region_margin) or transition_region_margin < 0.0:
+            raise ValueError("transition_region_margin must be non-negative and finite")
         self.zone_id = zone_id
         self._id_factory = id_factory or _local_id_factory()
         self.high_threshold = float(high_threshold)
@@ -245,6 +397,10 @@ class ZoneTracker:
         self.matching_threshold = float(matching_threshold)
         self.lost_seconds = float(lost_seconds)
         self.min_hits = int(min_hits)
+        self.transition_matching_threshold = float(transition_matching_threshold)
+        self.transition_max_seconds = effective_transition_max_seconds
+        self.transition_region_margin = float(transition_region_margin)
+        self.transition_regions = dict(transition_regions or {})
         self._tracks: list[_Track] = []
         self._last_timestamp: Optional[float] = None
 
@@ -263,6 +419,8 @@ class ZoneTracker:
         track.last_observed = observation
         track.last_seen = timestamp
         track.confidence = float(detection.confidence)
+        track.last_source = detection.source
+        track.last_table_id = detection.table_id
         track.hit_count += 1
         track.missed = 0
         track.state = "confirmed" if track.hit_count >= min_hits else "tentative"
@@ -311,7 +469,15 @@ class ZoneTracker:
                 continue
             if box[2] <= box[0] or box[3] <= box[1]:
                 continue
-            valid_detections.append(Detection(box, max(0.0, min(1.0, confidence))))
+            valid_detections.append(
+                Detection(
+                    box,
+                    max(0.0, min(1.0, confidence)),
+                    source=detection.source,
+                    table_id=detection.table_id,
+                    corroborated=detection.corroborated,
+                )
+            )
 
         high_indices = [
             index
@@ -354,7 +520,30 @@ class ZoneTracker:
         matched_tracks.update(track_index for track_index, _ in low_matches)
         matched_detections.update(detection_index for _, detection_index in low_matches)
 
-        for track_index, detection_index in high_matches + low_matches:
+        # A standing/full-body RF-DETR box and a seated/partial crop box can
+        # fail ordinary IoU association. Give only unmatched source-switching
+        # observations one restricted recovery attempt before spawning IDs.
+        transition_tracks = [
+            index for index in range(len(self._tracks)) if index not in matched_tracks
+        ]
+        transition_detections = [
+            index for index in range(len(valid_detections)) if index not in matched_detections
+        ]
+        transition_matches, _, _ = _associate_transitions(
+            self._tracks,
+            transition_tracks,
+            valid_detections,
+            transition_detections,
+            timestamp,
+            matching_threshold=self.transition_matching_threshold,
+            max_seconds=self.transition_max_seconds,
+            regions=self.transition_regions,
+            region_margin=self.transition_region_margin,
+        )
+        matched_tracks.update(track_index for track_index, _ in transition_matches)
+        matched_detections.update(detection_index for _, detection_index in transition_matches)
+
+        for track_index, detection_index in high_matches + low_matches + transition_matches:
             self._update(
                 self._tracks[track_index],
                 valid_detections[detection_index],
@@ -373,7 +562,7 @@ class ZoneTracker:
                 track.state = "lost"
 
         # New tracks are created only from high-confidence detections that were
-        # not used to recover an existing track in either association round.
+        # not consumed by normal, low-confidence, or source-transition recovery.
         for detection_index in unmatched_high_detections:
             if detection_index in matched_detections:
                 continue
@@ -388,6 +577,8 @@ class ZoneTracker:
                 last_seen=timestamp,
                 confidence=detection.confidence,
                 last_observed=detection.bbox,
+                last_source=detection.source,
+                last_table_id=detection.table_id,
             )
             track.state = "confirmed" if self.min_hits == 1 else "tentative"
             track.hit_count = 1
@@ -413,6 +604,8 @@ class ZoneTracker:
                     last_seen=track.last_seen,
                     hit_count=track.hit_count,
                     track_age=max(0.0, timestamp - track.first_seen),
+                    source=track.last_source,
+                    table_id=track.last_table_id,
                 )
             )
         return results

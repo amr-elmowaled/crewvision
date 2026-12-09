@@ -1,4 +1,9 @@
-"""Separate integration points reserved for the staff-ID and occupancy teams."""
+"""External implementation handoffs used by the core vision engine.
+
+The engine owns capture, coordinate conversion, duplicate reconciliation,
+short-term tracking, and scene construction. The three callbacks below are
+intentionally neutral scaffolds for their owning developers.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +13,8 @@ if __package__:
         StaffIdentificationResult,
         TableOccupancyRequest,
         TableOccupancyResult,
+        TablePeopleDetectionRequest,
+        TablePeopleDetectionResult,
     )
 else:
     from contracts import (
@@ -15,26 +22,62 @@ else:
         StaffIdentificationResult,
         TableOccupancyRequest,
         TableOccupancyResult,
+        TablePeopleDetectionRequest,
+        TablePeopleDetectionResult,
     )
+
+
+def detect_table_people(request: TablePeopleDetectionRequest) -> TablePeopleDetectionResult:
+    """Return crop-local person boxes for every table crop.
+
+    **IMPLEMENTATION HANDOFF — TABLE-CROP/YOLO DEVELOPER.** Implement the
+    batched YOLO26n inference here, or inject another callable with this exact
+    contract into ``VisionEngine(detect_table_people=...)``. This callback owns
+    crop preprocessing, resize/letterbox inversion to crop-local pixels, model
+    inference, per-model confidence filtering, and detector-internal NMS.
+
+    ``request.crops`` contains all configured table detection crops from one
+    captured frame. Each ``TableCrop`` has a ``table_id``, an independently
+    clipped read-only BGR ``image``, its full-frame crop geometry, and explicit
+    color/bbox formats. Batch these images rather than starting one model or
+    uncontrolled inference worker per table/camera. ``request.frame`` is the
+    same full frame and is supplied read-only for additional context if needed.
+
+    Return ``table_id -> Sequence[Detection]``. Every ``Detection.bbox`` must be
+    an ``(x1, y1, x2, y2)`` box in pixels **local to that TableCrop.image**, not
+    full-frame coordinates and not resized/letterboxed model coordinates. Omit
+    empty crops. Do not return track IDs, permanent identities, table occupancy,
+    or cumulative/current counts. The engine sets source/table metadata,
+    translates boxes to full-frame coordinates, reconciles duplicates, and runs
+    the single shared tracker.
+
+    The neutral scaffold returns no crop detections.
+    """
+
+    del request
+    return {}
 
 
 def identify_staff(request: StaffIdentificationRequest) -> StaffIdentificationResult:
     """Return permanent individual staff IDs for due tracks using OSNet.
 
-    **Implementation handoff.** The caller supplies batched full frames,
-    independently clipped BGR person crops, full-frame xyxy boxes, track IDs,
-    confidence, timestamps, track age/length, and previously resolved staff IDs.
+    **IMPLEMENTATION HANDOFF — OSNET/STAFF-IDENTITY DEVELOPER.** The caller
+    supplies batched full frames, independently clipped BGR person crops,
+    full-frame xyxy boxes, track IDs, confidence, timestamps, track age/length,
+    and previously resolved staff IDs. Crop-table person detection and employee
+    identification remain separate handoffs.
 
-    Return a mapping ``track_id -> staff_id``. A string ``staff_id`` must be a
-    stable permanent identifier for one employee, not merely a local track ID.
-    Return ``None`` for tracks confidently known not to be employees. Omit a
-    track when OSNet has no confident update; the engine will retain its cached
-    identity. Matching against enrolled employees, OSNet feature extraction,
-    embeddings galleries, and confidence/hysteresis policy belong in this
-    function. No OSNet inference is performed by the short-term tracker.
+    Return ``track_id -> permanent_staff_id`` for confidently identified
+    employees. Return ``track_id -> None`` to confidently clear non-employee
+    status. **Omit a track to retain its currently cached ID when OSNet has no
+    confident update.** A string ``staff_id`` must identify one employee across
+    tracks and zones, not a local track or a venue. Invalid IDs drop the frame
+    rather than emitting fabricated identity.
 
-    The neutral scaffold returns no updates. Known people therefore remain
-    ``VPerson`` until this function is implemented.
+    The intended implementation owns OSNet embeddings, the enrolled per-venue
+    employee gallery, matching thresholds, and temporal hysteresis. No OSNet
+    inference is performed by the short-term tracker. Unknown/customer people
+    do not require permanent identity. This neutral scaffold returns no updates.
     """
 
     del request
@@ -42,21 +85,23 @@ def identify_staff(request: StaffIdentificationRequest) -> StaffIdentificationRe
 
 
 def detect_table_occupancy(request: TableOccupancyRequest) -> TableOccupancyResult:
-    """Return currently occupied configured tables.
+    """Return currently occupied configured tables using reconciled tracks.
 
-    **Implementation handoff.** The caller supplies all configured table IDs
-    and full-frame ``[x, y, width, height]`` regions, the read-only BGR frame,
-    capture timestamp, zone ID, and all currently observed people. Each person
-    includes track ID, full-frame xyxy box, confidence, clipped BGR crop,
-    track history, and ``staff_id`` (or ``None`` for customers/unresolved
-    people). Table detection is intentionally not run in the engine.
+    **IMPLEMENTATION HANDOFF — TABLE-OCCUPANCY DEVELOPER.** The caller supplies
+    all configured table IDs and full-frame ``[x, y, width, height]`` regions,
+    the read-only full-frame BGR frame, capture timestamp, zone ID, and all
+    currently observed people after cross-detector reconciliation and tracking.
+    Each person includes one track ID, full-frame xyxy box, confidence, clipped
+    BGR crop, track history, and resolved ``staff_id``.
 
-    Return ``table_id -> occupant_track_ids``. Valid occupant IDs are currently
-    visible track IDs in this scene; unknown table IDs and duplicate IDs are
-    ignored by the engine. Omitted/empty tables are reported empty. Employee
-    exclusion, geometry, seat association, and temporal smoothing belong in
-    this function. The caller emits a ``VTable`` for every table on every scene.
+    Return ``table_id -> current_occupant_track_ids``. Valid occupant IDs are
+    currently visible track IDs in this scene. Unknown/stale IDs and duplicates
+    are ignored by the engine; a track returned for multiple tables is emitted
+    only for the first configured table. Empty/omitted tables are emitted empty.
+    Employee exclusion, seat geometry, and temporal smoothing belong here. Do
+    not run another person detector or count raw RF-DETR/YOLO observations.
 
+    A callback exception drops the frame rather than reporting false vacancy.
     The neutral scaffold returns no occupied tables.
     """
 
@@ -64,4 +109,4 @@ def detect_table_occupancy(request: TableOccupancyRequest) -> TableOccupancyResu
     return {}
 
 
-__all__ = ["identify_staff", "detect_table_occupancy"]
+__all__ = ["detect_table_people", "identify_staff", "detect_table_occupancy"]

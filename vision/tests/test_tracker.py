@@ -87,6 +87,82 @@ def test_cross_zone_isolation_and_shared_id_allocation():
     assert itertools_count is allocated
 
 
+def make_transition_tracker(**overrides):
+    options = {
+        "lost_seconds": 1.5,
+        "transition_max_seconds": 1.5,
+        "transition_regions": {"table-1": (0.0, 0.0, 300.0, 300.0)},
+    }
+    options.update(overrides)
+    return make_tracker(**options)
+
+
+def test_general_to_table_crop_transition_preserves_track_id():
+    tracker = make_transition_tracker()
+    standing = Detection(
+        (100.0, 40.0, 140.0, 200.0), 0.9, source="rfdetr"
+    )
+    seated = Detection(
+        (105.0, 180.0, 145.0, 220.0),
+        0.9,
+        source="table_yolo",
+        table_id="table-1",
+    )
+
+    tracker.update([standing], 0.0)
+    track_id = tracker.update([standing], 0.2)[0].track_id
+    tracker.update([], 0.4)
+    recovered = tracker.update([seated], 0.6)
+
+    assert len(recovered) == 1
+    assert recovered[0].track_id == track_id
+    assert recovered[0].bbox == seated.bbox
+    assert recovered[0].source == "table_yolo"
+    assert recovered[0].table_id == "table-1"
+
+
+def test_table_crop_to_general_transition_preserves_track_id():
+    tracker = make_transition_tracker()
+    seated = Detection(
+        (105.0, 180.0, 145.0, 220.0),
+        0.9,
+        source="table_yolo",
+        table_id="table-1",
+    )
+    standing = Detection(
+        (100.0, 40.0, 140.0, 200.0), 0.9, source="rfdetr"
+    )
+
+    tracker.update([seated], 0.0)
+    track_id = tracker.update([seated], 0.2)[0].track_id
+    recovered = tracker.update([standing], 0.4)
+
+    assert len(recovered) == 1
+    assert recovered[0].track_id == track_id
+    assert recovered[0].source == "rfdetr"
+    assert recovered[0].table_id is None
+
+
+def test_source_switch_without_table_transition_region_is_not_loosely_matched():
+    tracker = make_tracker(min_hits=1)
+    standing = Detection(
+        (100.0, 40.0, 140.0, 200.0), 0.9, source="rfdetr"
+    )
+    seated = Detection(
+        (105.0, 180.0, 145.0, 220.0),
+        0.9,
+        source="table_yolo",
+        table_id="table-1",
+    )
+
+    first_id = tracker.update([standing], 0.0)[0].track_id
+    tracker.update([], 0.2)
+    recovered = tracker.update([seated], 0.4)
+
+    assert len(recovered) == 1
+    assert recovered[0].track_id != first_id
+
+
 def test_invalid_detections_do_not_crash_tracker():
     tracker = make_tracker(min_hits=1)
     output = tracker.update(

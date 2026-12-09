@@ -26,34 +26,48 @@ import numpy as np
 
 if __package__:
     from .callbacks import detect_table_occupancy as default_table_occupancy
+    from .callbacks import detect_table_people as default_table_people
     from .callbacks import identify_staff as default_identify_staff
     from .contracts import (
+        GENERAL_PERSON_SOURCE,
+        TABLE_CROP_PERSON_SOURCE,
         Detection,
         StaffIdentifier,
         StaffIdentificationRequest,
+        TableCrop,
         TableId,
         TableOccupancyDetector,
         TableOccupancyRequest,
+        TablePeopleDetectionRequest,
+        TablePeopleDetector,
         TableRegion,
         TrackedPerson,
     )
     from .detector import PersonDetector, RFDetrNanoDetector
+    from .fusion import reconcile_detections
     from .tracker import TrackMatch, ZoneTracker
     from .vision_objects import Scene, VPerson, VStaff, VTable
 else:
     from callbacks import detect_table_occupancy as default_table_occupancy
+    from callbacks import detect_table_people as default_table_people
     from callbacks import identify_staff as default_identify_staff
     from contracts import (
+        GENERAL_PERSON_SOURCE,
+        TABLE_CROP_PERSON_SOURCE,
         Detection,
         StaffIdentifier,
         StaffIdentificationRequest,
+        TableCrop,
         TableId,
         TableOccupancyDetector,
         TableOccupancyRequest,
+        TablePeopleDetectionRequest,
+        TablePeopleDetector,
         TableRegion,
         TrackedPerson,
     )
     from detector import PersonDetector, RFDetrNanoDetector
+    from fusion import reconcile_detections
     from tracker import TrackMatch, ZoneTracker
     from vision_objects import Scene, VPerson, VStaff, VTable
 
@@ -77,6 +91,7 @@ class _ZoneState:
     stream: str | int
     frame_region: tuple[float, float, float, float]
     tables: tuple[TableRegion, ...] = ()
+    table_detection_regions: tuple[TableRegion, ...] = ()
     tracker: ZoneTracker = field(init=False)
     identities: dict[int, _IdentityCache] = field(default_factory=dict)
 
@@ -189,6 +204,40 @@ def _tables_for_zone(zone: Mapping[str, object], zone_id: Hashable) -> tuple[Tab
     return tuple(tables)
 
 
+def _table_detection_regions_for_zone(
+    zone: Mapping[str, object], tables: tuple[TableRegion, ...], zone_id: Hashable
+) -> tuple[TableRegion, ...]:
+    """Resolve optional expanded YOLO detection crops for configured tables.
+
+    The detection region may include chairs, seated bodies, and approach
+    context. When omitted, the configured table region itself is used so
+    existing configurations remain valid. Occupancy geometry remains the
+    separate ``TableRegion`` values emitted to the occupancy callback.
+    """
+
+    raw_tables = zone.get("tables") or []
+    if not isinstance(raw_tables, Sequence) or isinstance(raw_tables, (str, bytes)):
+        raise ValueError("tables must be a list")
+    if len(raw_tables) != len(tables):
+        raise ValueError("table detection regions do not match configured tables")
+
+    regions: list[TableRegion] = []
+    for raw_table, table in zip(raw_tables, tables):
+        if isinstance(raw_table, Mapping) and raw_table.get("detection_region") is not None:
+            region = raw_table["detection_region"]
+        else:
+            region = list(table.coordinates) + list(table.dimensions)
+        x, y, width, height = _region_xywh(region, f"table {table.table_id!r} detection_region")
+        regions.append(
+            TableRegion(
+                table_id=table.table_id,
+                coordinates=(x, y),
+                dimensions=(width, height),
+            )
+        )
+    return tuple(regions)
+
+
 def _read_config(config_path: str | os.PathLike[str]) -> dict[str, object]:
     path = Path(config_path)
     with path.open("r", encoding="utf-8") as config_file:
@@ -275,6 +324,47 @@ def _readonly_frame(frame: np.ndarray) -> np.ndarray:
     return readonly
 
 
+def _full_frame_detections(
+    raw_detections: Sequence[Detection],
+    *,
+    offset_x: float,
+    offset_y: float,
+    frame_width: int,
+    frame_height: int,
+    source: str,
+    table_id: Optional[TableId] = None,
+) -> list[Detection]:
+    """Translate validated crop-local detections into full-frame observations."""
+
+    detections: list[Detection] = []
+    for raw_detection in raw_detections or []:
+        confidence = float(raw_detection.confidence)
+        if not math.isfinite(confidence):
+            continue
+        local_box = tuple(float(value) for value in raw_detection.bbox)
+        if len(local_box) != 4 or not all(math.isfinite(value) for value in local_box):
+            continue
+        full_box = (
+            local_box[0] + offset_x,
+            local_box[1] + offset_y,
+            local_box[2] + offset_x,
+            local_box[3] + offset_y,
+        )
+        full_box = _clip_box(full_box, frame_width, frame_height)
+        if full_box[2] <= full_box[0] or full_box[3] <= full_box[1]:
+            continue
+        detections.append(
+            Detection(
+                bbox=full_box,
+                confidence=confidence,
+                source=source,
+                table_id=table_id,
+                corroborated=bool(getattr(raw_detection, "corroborated", False)),
+            )
+        )
+    return detections
+
+
 class VisionEngine:
     """Produce one :class:`Scene` per observed frame per independent zone."""
 
@@ -284,6 +374,7 @@ class VisionEngine:
         buffer_limit: int = 500,
         *,
         detector: Optional[PersonDetector] = None,
+        detect_table_people: TablePeopleDetector = default_table_people,
         identify_staff: StaffIdentifier = default_identify_staff,
         detect_table_occupancy: TableOccupancyDetector = default_table_occupancy,
     ) -> None:
@@ -303,6 +394,7 @@ class VisionEngine:
         self._scheduled_scene_enqueues = 0
 
         self._config = _read_config(config_path)
+        self._detect_table_people = detect_table_people
         self._identify_staff = identify_staff
         self._detect_table_occupancy = detect_table_occupancy
 
@@ -341,6 +433,47 @@ class VisionEngine:
         )
         if self._reid_interval_seconds < 0.0:
             raise ValueError("reid_interval_seconds must be non-negative")
+
+        self._fusion_iou_threshold = _finite_number(
+            self._config.get("fusion_iou_threshold", 0.20), "fusion_iou_threshold"
+        )
+        self._fusion_containment_threshold = _finite_number(
+            self._config.get("fusion_containment_threshold", 0.65),
+            "fusion_containment_threshold",
+        )
+        self._fusion_center_threshold = _finite_number(
+            self._config.get("fusion_center_threshold", 0.75), "fusion_center_threshold"
+        )
+        if not all(
+            0.0 <= value <= 1.0
+            for value in (
+                self._fusion_iou_threshold,
+                self._fusion_containment_threshold,
+                self._fusion_center_threshold,
+            )
+        ):
+            raise ValueError("fusion thresholds must be between zero and one")
+        if self._fusion_iou_threshold == 0.0 and self._fusion_containment_threshold == 0.0:
+            raise ValueError("at least one fusion overlap threshold must be positive")
+
+        self._transition_matching_threshold = _finite_number(
+            self._config.get("transition_matching_threshold", 0.75),
+            "transition_matching_threshold",
+        )
+        self._transition_max_seconds = _finite_number(
+            self._config.get("transition_max_seconds", self._lost_seconds),
+            "transition_max_seconds",
+        )
+        if self._transition_matching_threshold <= 0.0:
+            raise ValueError("transition_matching_threshold must be positive")
+        if not 0.0 <= self._transition_max_seconds <= self._lost_seconds:
+            raise ValueError("transition_max_seconds must be between zero and lost_seconds")
+        self._transition_region_margin = _finite_number(
+            self._config.get("transition_region_margin", 0.5),
+            "transition_region_margin",
+        )
+        if self._transition_region_margin < 0.0:
+            raise ValueError("transition_region_margin must be non-negative")
 
         self._zones = self._load_zones()
         self._apply_tracker_configuration()
@@ -393,12 +526,16 @@ class VisionEngine:
             frame_region = _region_xywh(
                 frame_region_value, f"zone {zone_id!r} frame_region"
             )
+            tables = _tables_for_zone(raw_zone, zone_id)
             zones.append(
                 _ZoneState(
                     zone_id=zone_id,
                     stream=_stream_url(raw_zone, self._config),
                     frame_region=frame_region,
-                    tables=_tables_for_zone(raw_zone, zone_id),
+                    tables=tables,
+                    table_detection_regions=_table_detection_regions_for_zone(
+                        raw_zone, tables, zone_id
+                    ),
                 )
             )
         return zones
@@ -413,6 +550,13 @@ class VisionEngine:
                 matching_threshold=self._matching_threshold,
                 lost_seconds=self._lost_seconds,
                 min_hits=self._min_hits,
+                transition_matching_threshold=self._transition_matching_threshold,
+                transition_max_seconds=self._transition_max_seconds,
+                transition_region_margin=self._transition_region_margin,
+                transition_regions={
+                    region.table_id: region.bbox_xyxy
+                    for region in zone.table_detection_regions
+                },
             )
 
     def _allocate_track_id(self) -> int:
@@ -714,24 +858,31 @@ class VisionEngine:
 
         crop, offset_x, offset_y = _crop_region(full_frame, zone.frame_region)
         raw_detections: Sequence[Detection] = [] if crop.size == 0 else self._detector.detect(crop)
-        detections: list[Detection] = []
-        for raw_detection in raw_detections or []:
-            confidence = float(raw_detection.confidence)
-            if not math.isfinite(confidence):
-                continue
-            local_box = tuple(float(value) for value in raw_detection.bbox)
-            if not all(math.isfinite(value) for value in local_box):
-                continue
-            full_box = (
-                local_box[0] + offset_x,
-                local_box[1] + offset_y,
-                local_box[2] + offset_x,
-                local_box[3] + offset_y,
-            )
-            full_box = _clip_box(full_box, frame_width, frame_height)
-            if full_box[2] <= full_box[0] or full_box[3] <= full_box[1]:
-                continue
-            detections.append(Detection(bbox=full_box, confidence=confidence))
+        general_detections = _full_frame_detections(
+            raw_detections,
+            offset_x=offset_x,
+            offset_y=offset_y,
+            frame_width=frame_width,
+            frame_height=frame_height,
+            source=GENERAL_PERSON_SOURCE,
+        )
+
+        readonly_frame = _readonly_frame(full_frame)
+        table_detections = self._collect_table_detections(
+            zone,
+            full_frame,
+            readonly_frame,
+            timestamp,
+            frame_width=frame_width,
+            frame_height=frame_height,
+        )
+        detections = reconcile_detections(
+            general_detections,
+            table_detections,
+            iou_threshold=self._fusion_iou_threshold,
+            containment_threshold=self._fusion_containment_threshold,
+            center_threshold=self._fusion_center_threshold,
+        )
 
         matches: list[TrackMatch] = zone.tracker.update(detections, timestamp)
         people = self._build_tracked_people(zone, full_frame, matches, timestamp)
@@ -744,7 +895,6 @@ class VisionEngine:
             person.last_identified_at = cache.last_identified_at
             person.identification_due = self._identification_due(cache, timestamp)
 
-        readonly_frame = _readonly_frame(full_frame)
         people_to_identify = [person for person in people if person.identification_due]
         if people_to_identify:
             request = StaffIdentificationRequest(
@@ -806,9 +956,14 @@ class VisionEngine:
                 )
 
         valid_track_ids = {person.track_id for person in people}
+        claimed_occupant_ids: set[int] = set()
         for table in zone.tables:
             returned_occupants = occupancy_results.get(table.table_id, []) or []
-            occupants = _valid_occupants(returned_occupants, valid_track_ids)
+            occupants = _valid_occupants(
+                returned_occupants,
+                valid_track_ids,
+                claimed_occupant_ids=claimed_occupant_ids,
+            )
             scene_objects.append(
                 VTable(
                     coordinates=list(table.coordinates),
@@ -820,6 +975,72 @@ class VisionEngine:
 
         self._prune_identity_cache(zone, timestamp)
         return Scene(zone_id=zone.zone_id, timestamp=timestamp, detected_objects=scene_objects)
+
+    def _collect_table_detections(
+        self,
+        zone: _ZoneState,
+        full_frame: np.ndarray,
+        readonly_frame: np.ndarray,
+        timestamp: float,
+        *,
+        frame_width: int,
+        frame_height: int,
+    ) -> list[Detection]:
+        """Invoke the external crop detector and normalize its local boxes.
+
+        YOLO, batching, letterboxing, and model thresholds belong to the crop
+        callback. This core method owns crop extraction and conversion of the
+        returned crop-local boxes into full-frame tracker observations.
+        """
+
+        crops: list[TableCrop] = []
+        for region in zone.table_detection_regions:
+            image, left, top = _crop_region(full_frame, region.bbox_xywh)
+            if image.size == 0:
+                continue
+            image.flags.writeable = False
+            crops.append(
+                TableCrop(
+                    table_id=region.table_id,
+                    coordinates=(float(left), float(top)),
+                    dimensions=(float(image.shape[1]), float(image.shape[0])),
+                    image=image,
+                )
+            )
+        if not crops:
+            return []
+
+        results = self._detect_table_people(
+            TablePeopleDetectionRequest(
+                zone_id=zone.zone_id,
+                timestamp=timestamp,
+                frame=readonly_frame,
+                crops=tuple(crops),
+            )
+        ) or {}
+        valid_table_ids = {crop.table_id for crop in crops}
+        unknown_table_ids = [table_id for table_id in results if table_id not in valid_table_ids]
+        if unknown_table_ids:
+            LOGGER.warning(
+                "Ignoring table-crop detections for unknown table IDs %r in zone %r",
+                unknown_table_ids,
+                zone.zone_id,
+            )
+
+        detections: list[Detection] = []
+        for crop in crops:
+            detections.extend(
+                _full_frame_detections(
+                    results.get(crop.table_id, []) or [],
+                    offset_x=crop.coordinates[0],
+                    offset_y=crop.coordinates[1],
+                    frame_width=frame_width,
+                    frame_height=frame_height,
+                    source=TABLE_CROP_PERSON_SOURCE,
+                    table_id=crop.table_id,
+                )
+            )
+        return detections
 
     def _identification_due(self, cache: _IdentityCache, timestamp: float) -> bool:
         if not cache.checked or cache.last_identified_at is None:
@@ -892,7 +1113,12 @@ class VisionEngine:
         self.close()
 
 
-def _valid_occupants(returned: object, valid_track_ids: set[int]) -> tuple[int, ...]:
+def _valid_occupants(
+    returned: object,
+    valid_track_ids: set[int],
+    *,
+    claimed_occupant_ids: Optional[set[int]] = None,
+) -> tuple[int, ...]:
     if isinstance(returned, (str, bytes)):
         raise ValueError("occupant collections must contain track IDs, not strings")
     if not isinstance(returned, Sequence):
@@ -902,16 +1128,22 @@ def _valid_occupants(returned: object, valid_track_ids: set[int]) -> tuple[int, 
     for track_id in returned:
         if isinstance(track_id, bool) or not isinstance(track_id, int):
             raise ValueError(f"invalid occupant track ID {track_id!r}")
-        if track_id not in valid_track_ids or track_id in seen:
-            # Unknown/stale track IDs are ignored rather than emitted into an
-            # inconsistent Scene. Table-specific strictness remains available
-            # to the occupancy implementation. Duplicate IDs are harmless.
+        if (
+            track_id not in valid_track_ids
+            or track_id in seen
+            or (claimed_occupant_ids is not None and track_id in claimed_occupant_ids)
+        ):
+            # Unknown/stale IDs and a track already claimed by an earlier table
+            # are ignored rather than emitted into an inconsistent current-
+            # occupant snapshot. Duplicate IDs within one table are harmless.
             if track_id in seen:
                 continue
-            LOGGER.warning("Ignoring unknown occupant track ID %r", track_id)
+            LOGGER.warning("Ignoring unknown or already-claimed occupant track ID %r", track_id)
             continue
         occupants.append(track_id)
         seen.add(track_id)
+        if claimed_occupant_ids is not None:
+            claimed_occupant_ids.add(track_id)
     return tuple(occupants)
 
 

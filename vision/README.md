@@ -20,12 +20,18 @@ No consumer-side polling loop is used.
    has at most one pending frame; stale pending input is overwritten, not
    accumulated. No zone has a private GPU model.
 3. One shared **RF-DETR Nano** person detector processes the configured
-   `frame_region`. Boxes are translated back to full-frame pixels. Person-only
-   detections are supplied to a per-zone tracker; no table detector is used.
-4. Each zone has independent CPU ByteTrack-style tracking:
+   `frame_region`. In parallel, the external table-crop callback receives all
+   configured table detection crops from the same frame. Its YOLO implementation
+   is owned by the table-crop developer; the engine converts the returned
+   crop-local boxes to full-frame pixels.
+4. Core-engine reconciliation assigns general and crop observations one-to-one
+   before tracking, so the same person detected by both sources becomes one
+   candidate observation. Overlapping crop outputs are reconciled the same way.
+5. Each zone has independent CPU ByteTrack-style tracking:
    - Kalman constant-velocity prediction.
-   - High-confidence association followed by lower-confidence association.
-   - IoU and center-distance matching.
+   - High-confidence association, lower-confidence association, then a
+     restricted general/crop source-transition recovery pass.
+   - IoU, containment, and center-distance matching.
    - Confirmed-track output and short lost-track retention for reacquisition.
    - Globally unique numeric track IDs within an engine run; IDs are not reused.
    - No per-frame OSNet appearance matching.
@@ -53,7 +59,11 @@ The existing `vision/config.json` contains a valid example. Relevant fields:
       "stream": "stream1",
       "frame_region": [200, 300, 700, 900],
       "tables": [
-        {"table_id": "dining-1-table-1", "region": [250, 350, 120, 120]}
+        {
+          "table_id": "dining-1-table-1",
+          "region": [250, 350, 120, 120],
+          "detection_region": [220, 320, 180, 180]
+        }
       ]
     }
   ],
@@ -69,13 +79,24 @@ The existing `vision/config.json` contains a valid example. Relevant fields:
   "matching_threshold": 0.65,
   "lost_seconds": 1.5,
   "min_hits": 2,
+  "fusion_iou_threshold": 0.2,
+  "fusion_containment_threshold": 0.65,
+  "fusion_center_threshold": 0.75,
+  "transition_matching_threshold": 0.75,
+  "transition_max_seconds": 1.5,
+  "transition_region_margin": 0.5,
   "reid_interval_seconds": 1.0
 }
 ```
 
-`frame_region` is `[x, y, width, height]`. Every table `region` uses the same
-format in full-frame pixels. Table coordinates are static configuration;
-there is no table inference. `model_path` can point to an RF-DETR Nano
+`frame_region` is `[x, y, width, height]`. Every table `region` and optional
+`detection_region` uses the same format in full-frame pixels. Table coordinates
+are static configuration; there is no table-surface inference. `region` is the
+occupancy/display geometry, while `detection_region` is the expanded crop sent
+to the external table-person detector (tables, chairs, seated bodies, and
+approach context). When omitted, `detection_region` defaults to `region`.
+Fusion thresholds reconcile same-frame general/crop duplicates; transition
+thresholds control the restricted source-switch recovery pass. `model_path` can point to an RF-DETR Nano
 checkpoint. If omitted/null, RF-DETR's normal pretrained Nano checkpoint is
 used. `RFDETR_NANO_MODEL` can also supply `model_path`. Do not commit private
 camera credentials, enrolled face/staff embeddings, or model artifacts.
@@ -92,20 +113,41 @@ per zone, **31 FPS lower-bound aggregate throughput supports at most six
 zones in theory**, with no budget left for OSNet or occupancy; practical
 capacity is lower and must be measured on the deployment GPU. More zones do
 not get extra private detectors, and excess work is dropped rather than
-queued without bound. Capture/decoding, other applications, and callback cost
-must also fit within the deployment budget.
+queued without bound. Capture/decoding, other applications, callback cost,
+and the external table-crop YOLO batch must also fit within the deployment
+budget; measure total crops per processed frame, not one isolated crop.
 
 ## Separate callback handoffs
 
 Inject callbacks when constructing `VisionEngine`, or replace the neutral
-functions in `callbacks.py`. Both are **synchronous** calls on the single
-inference coordinator. This serializes shared GPU use and avoids one OSNet
-instance per camera. A callback must not start uncontrolled per-camera GPU
-inference. The callbacks receive independently usable copies; read-only full
-frames cannot be modified. `reid_interval_seconds=0` requests identification
-on every processed frame. Defaults return no updates / no occupied tables.
+functions in `callbacks.py`. All three are **synchronous** calls on the single
+inference coordinator. This serializes shared GPU use and avoids one OSNet or
+table-YOLO instance per camera. A callback must not start uncontrolled
+per-camera GPU inference. The callbacks receive independently usable copies;
+read-only full frames and crops cannot be modified.
+`reid_interval_seconds=0` requests identification on every processed frame.
+Defaults return no crop detections, no staff updates, and no occupied tables.
 
-### `identify_staff(request)`
+### `detect_table_people(request)` — table-crop developer
+
+Called **before tracking** on every processed frame with configured table
+crops. `request` contains `zone_id`, capture `timestamp`, read-only full-frame
+BGR `frame`, `frame_color="BGR"`, and `crops`. Each `TableCrop` contains:
+
+- `table_id`, actual clipped full-frame `coordinates`/`dimensions`, and
+  `bbox_xyxy` / `bbox_xywh` properties.
+- An independently clipped, read-only BGR `image` in that actual crop.
+- `crop_color="BGR"` and `bbox_format="xyxy"`.
+
+**That developer owns** batched YOLO preprocessing, letterbox/resize inversion,
+inference, confidence filtering, and crop-internal NMS. Return
+`table_id -> Detection` sequences where every bbox is xyxy pixels **local to
+that crop image**, not full-frame or letterboxed coordinates. Omit empty crops.
+Do not assign IDs, identify staff, classify occupancy, or count people. The
+engine translates boxes, reconciles duplicates against RF-DETR and overlapping
+crops, and supplies one candidate stream to the shared tracker.
+
+### `identify_staff(request)` — OSNet developer
 
 Called in batches for newly confirmed tracks and periodic re-identification
 refresh. `request` contains `zone_id`, `timestamp`, read-only full-frame BGR
@@ -131,7 +173,7 @@ permanent individual employee gallery, matching thresholds, and temporal
 hysteresis. Track IDs must not be substituted for permanent employee IDs.
 Unknown/customer people do not require permanent identity.
 
-### `detect_table_occupancy(request)`
+### `detect_table_occupancy(request)` — occupancy developer
 
 Called on every processed scene after staff resolution. `request` contains
 `zone_id`, `timestamp`, read-only full-frame BGR `frame`, `tables`, and `people`
@@ -172,6 +214,7 @@ async def run():
         "vision/config.json",
         buffer_limit=500,
         identify_staff=my_osnet_identifier,
+        detect_table_people=my_table_crop_yolo,
         detect_table_occupancy=my_table_occupancy,
     )
     try:
@@ -200,9 +243,9 @@ Camera access, RF-DETR sample inference, throughput, and real callback quality
 must be verified with suitable recorded footage, table coordinates, and staff
 enrollment data on the target GPU.
 
-All automated tests are run on Google Colab MCP, including CPU tests and any
-RF-DETR sample test, never as local test runs. With a Colab checkout, install
-`vision/requirements.txt`, then run `pytest -q vision` with
-`PYTHONPATH=vision` or run `pytest -q` from `vision`. Tests for the two
-handoffs use injected fakes; OSNet and occupancy tests are supplied by their
-owning developers.
+Run ordinary CPU/unit tests locally with `pytest -q vision` from the repository
+root after installing `vision/requirements.txt`. Use Google Colab MCP only
+for GPU inference or tests/benchmarks that download large artifacts (100+ MB).
+Tests for the external handoffs use injected fakes; real YOLO, OSNet, and
+occupancy quality tests are supplied by their owning developers and require
+recorded footage/enrollment data as applicable.

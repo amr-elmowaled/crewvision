@@ -9,11 +9,13 @@
             "tables": [
                 {
                     "table_id": "51-table-1",
-                    "region": [250, 350, 120, 120]
+                    "region": [250, 350, 120, 120],
+                    "detection_region": [220, 320, 180, 180]
                 },
                 {
                     "table_id": "51-table-2",
-                    "region": [450, 500, 120, 120]
+                    "region": [450, 500, 120, 120],
+                    "detection_region": [420, 470, 180, 180]
                 }
             ]
         }
@@ -30,5 +32,11 @@
     "matching_threshold": 0.65,
     "lost_seconds": 1.5,
     "min_hits": 2,
+    "fusion_iou_threshold": 0.2,
+    "fusion_containment_threshold": 0.65,
+    "fusion_center_threshold": 0.75,
+    "transition_matching_threshold": 0.75,
+    "transition_max_seconds": 1.5,
+    "transition_region_margin": 0.5,
     "reid_interval_seconds": 1.0
 }
