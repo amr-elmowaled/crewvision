@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import QHBoxLayout, QMainWindow, QStackedWidget, QWidget
 from ui.pages.analytics_page import AnalyticsPage
 from ui.pages.overview_page import OverviewPage
 from ui.pages.placeholder_page import PlaceholderPage
+from ui.pages.staff_page import StaffPage
 from ui.pages.tables_page import TablesPage
 from ui.theme import APP_STYLESHEET
 from ui.widgets.sidebar import SidebarWidget
@@ -112,6 +113,9 @@ class CrewVisionMainWindow(QMainWindow):
         analytics_page = AnalyticsPage()
         analytics_page.navigate_requested.connect(self.navigate_to)
 
+        staff_page = StaffPage()
+        staff_page.navigate_requested.connect(self.navigate_to)
+
         defaults = {
             "overview": overview_page,
             "live_view": PlaceholderPage(
@@ -121,12 +125,7 @@ class CrewVisionMainWindow(QMainWindow):
                 "live_view",
             ),
             "tables": tables_page,
-            "staff": PlaceholderPage(
-                "Staff",
-                "Team activity, observed presence, and floor coverage",
-                "Abdullah Lababidi",
-                "staff",
-            ),
+            "staff": staff_page,
             "analytics": analytics_page,
             "settings": PlaceholderPage(
                 "Settings",
