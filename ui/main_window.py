@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import QHBoxLayout, QMainWindow, QStackedWidget, QWidget
 from ui.pages.analytics_page import AnalyticsPage
 from ui.pages.overview_page import OverviewPage
 from ui.pages.placeholder_page import PlaceholderPage
+from ui.pages.settings_page import SettingsPage
 from ui.pages.staff_page import StaffPage
 from ui.pages.tables_page import TablesPage
 from ui.theme import APP_STYLESHEET
@@ -116,6 +117,8 @@ class CrewVisionMainWindow(QMainWindow):
         staff_page = StaffPage()
         staff_page.navigate_requested.connect(self.navigate_to)
 
+        settings_page = SettingsPage()
+
         defaults = {
             "overview": overview_page,
             "live_view": PlaceholderPage(
@@ -127,12 +130,7 @@ class CrewVisionMainWindow(QMainWindow):
             "tables": tables_page,
             "staff": staff_page,
             "analytics": analytics_page,
-            "settings": PlaceholderPage(
-                "Settings",
-                "Camera configuration, homography calibration, and system preferences",
-                "Abdullah Lababidi",
-                "settings",
-            ),
+            "settings": settings_page,
         }
         for key in self.PAGE_ORDER:
             widget = defaults[key]

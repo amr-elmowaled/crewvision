@@ -64,11 +64,11 @@ class Scene:
 
     def get_persons(self):
         """returns a list of only detected Person class instances in this snapshot"""
-        pass
+        return [obj for obj in self.__detected_objects if isinstance(obj, VPerson)]
 
     def get_tables(self):
-            """returns a list of only detected Table class instances in this snapshot"""
-            pass
+        """returns a list of only detected Table class instances in this snapshot"""
+        return [obj for obj in self.__detected_objects if isinstance(obj, VTable)]
 
     def get_timestamp(self):
         """return camera capture time in float timestamp format"""
