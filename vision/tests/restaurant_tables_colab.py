@@ -30,6 +30,7 @@ if str(VISION_DIR) not in sys.path:
 
 from contracts import Detection, TableRegion  # noqa: E402
 from detector import RFDetrNanoDetector  # noqa: E402
+import engine as engine_module  # noqa: E402
 from engine import VisionEngine, _PendingFrame  # noqa: E402
 
 
@@ -341,6 +342,7 @@ def run(args):
                 "target_fps": 5.0,
                 "tracking_low_threshold": 0.1,
                 "tracking_high_threshold": HIGH_CONFIDENCE,
+                "table_crop_min_confidence": HIGH_CONFIDENCE,
                 # Independent still images must produce a scene immediately.
                 # Temporal confirmation is covered separately by unit tests.
                 "min_hits": 1,
@@ -414,6 +416,19 @@ def run(args):
     fused_by_class = defaultdict(lambda: defaultdict(int))
     derived_table_totals = defaultdict(int)
     seated_totals = defaultdict(int)
+    fusion_demotion_totals = defaultdict(int)
+    last_fusion_general: list[Detection] = []
+    last_fusion_result: list[Detection] = []
+    _original_reconcile = engine_module.reconcile_detections
+
+    def recording_reconcile(general_detections, table_detections, **kwargs):
+        nonlocal last_fusion_general, last_fusion_result
+        result = _original_reconcile(general_detections, table_detections, **kwargs)
+        last_fusion_general = list(general_detections)
+        last_fusion_result = list(result)
+        return result
+
+    engine_module.reconcile_detections = recording_reconcile
     durations = []
     samples = []
     errors = []
@@ -468,6 +483,8 @@ def run(args):
                 region.table_id: region.bbox_xyxy for region in detection_regions
             }
             zone.identities.clear()
+            last_fusion_general = []
+            last_fusion_result = []
             start = time.perf_counter()
             try:
                 scene = engine._process_zone(
@@ -491,6 +508,19 @@ def run(args):
                 if detection.confidence >= HIGH_CONFIDENCE
             ]
             fused_predictions = scene_person_detections(scene)
+            for general_detection in last_fusion_general:
+                if general_detection.confidence < HIGH_CONFIDENCE:
+                    continue
+                fusion_demotion_totals["high_rf_detections"] += 1
+                preserved = any(
+                    detection.bbox == general_detection.bbox
+                    and detection.confidence >= HIGH_CONFIDENCE
+                    for detection in last_fusion_result
+                )
+                if preserved:
+                    fusion_demotion_totals["preserved_high_rf_detections"] += 1
+                else:
+                    fusion_demotion_totals["demoted_high_rf_detections"] += 1
             rf_matched = evaluate_image(rf_predictions, people_gt, totals, by_class)
             yolo_matched = evaluate_image(yolo_predictions, people_gt, yolo_totals, yolo_by_class)
             fused_matched = evaluate_image(fused_predictions, people_gt, fused_totals, fused_by_class)
@@ -575,6 +605,15 @@ def run(args):
         "person_detection_table_yolo_crops_only": metric_summary(yolo_totals),
         "person_detection_fused_end_to_end": metric_summary(fused_totals),
         "person_detection": metric_summary(fused_totals),
+        "fusion_rf_demotion_check": {
+            "high_rf_detections": fusion_demotion_totals["high_rf_detections"],
+            "preserved_high_rf_detections": fusion_demotion_totals[
+                "preserved_high_rf_detections"
+            ],
+            "demoted_high_rf_detections": fusion_demotion_totals[
+                "demoted_high_rf_detections"
+            ],
+        },
         "per_ground_truth_class": {
             name: {
                 "ground_truth": values["ground_truth"],

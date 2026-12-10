@@ -71,29 +71,41 @@ def _duplicate_cost(
 
 
 def _merge_pair(existing: Detection, incoming: Detection) -> Detection:
-    """Keep one crop-preferred observation and mark cross-output support."""
+    """Keep general geometry/scores and crop provenance on cross-model matches."""
 
     if (
         existing.source == TABLE_CROP_PERSON_SOURCE
         and incoming.source == TABLE_CROP_PERSON_SOURCE
-        and existing.confidence >= incoming.confidence
     ):
-        primary = existing
-        alternate = incoming
+        # Overlapping crop groups still reconcile to the more confident crop.
+        primary = existing if existing.confidence >= incoming.confidence else incoming
+        alternate = incoming if primary is existing else existing
+        return Detection(
+            bbox=primary.bbox,
+            confidence=float(primary.confidence),
+            source=primary.source,
+            table_id=(
+                primary.table_id
+                if primary.table_id is not None
+                else alternate.table_id
+            ),
+            corroborated=True,
+        )
+
+    if existing.source == TABLE_CROP_PERSON_SOURCE:
+        general = incoming
+        crop = existing
     else:
-        # Crop observations normally localize seated people better. Raw scores
-        # from different model families are deliberately not compared.
-        primary = incoming
-        alternate = existing
+        general = existing
+        crop = incoming
+
+    # Crop support must not demote a good RF-DETR observation or replace its
+    # full-body box. Keep crop source/table metadata for source-switch tracking.
     return Detection(
-        bbox=primary.bbox,
-        confidence=float(primary.confidence),
-        source=primary.source,
-        table_id=(
-            primary.table_id
-            if primary.table_id is not None
-            else alternate.table_id
-        ),
+        bbox=general.bbox,
+        confidence=float(general.confidence),
+        source=crop.source,
+        table_id=crop.table_id if crop.table_id is not None else general.table_id,
         corroborated=True,
     )
 
@@ -105,14 +117,18 @@ def reconcile_detections(
     iou_threshold: float = 0.20,
     containment_threshold: float = 0.65,
     center_threshold: float = 0.75,
+    table_crop_min_confidence: float = 0.5,
 ) -> list[Detection]:
     """Return one candidate per reconciled same-frame observation group.
 
     General detections are candidates initially. Each table-crop output group
     is then assigned one-to-one against existing candidates with Hungarian
-    matching. Unmatched crop detections remain candidates. A candidate can
-    absorb another detection from a different overlapping crop, which handles
-    crop/crop duplicates without transitive matching within one crowded crop.
+    matching. Cross-model matches preserve the general bbox and confidence,
+    while crop source/table metadata records corroboration. Unmatched crop
+    detections are added only at ``table_crop_min_confidence`` or above. A
+    candidate can absorb another detection from a different overlapping crop,
+    which handles crop/crop duplicates without transitive matching within one
+    crowded crop.
 
     Detector-internal NMS remains the responsibility of each detector callback.
     This function only reconciles outputs; it does not assign track identities.
@@ -123,8 +139,14 @@ def reconcile_detections(
         raise ValueError("fusion IoU, containment, and center thresholds must be in [0, 1]")
     if iou_threshold == 0.0 and containment_threshold == 0.0:
         raise ValueError("at least one fusion overlap threshold must be positive")
+    if not math.isfinite(table_crop_min_confidence) or not (
+        0.0 <= table_crop_min_confidence <= 1.0
+    ):
+        raise ValueError("table_crop_min_confidence must be in [0, 1]")
 
     candidates = list(general_detections)
+    general_indices = set(range(len(candidates)))
+    merged_general_indices: set[int] = set()
     groups: dict[Hashable | None, list[Detection]] = {}
     for detection in table_detections:
         # The engine always supplies table_id. None remains a valid fallback
@@ -133,7 +155,11 @@ def reconcile_detections(
 
     for group in groups.values():
         if not candidates:
-            candidates.extend(group)
+            candidates.extend(
+                detection
+                for detection in group
+                if detection.confidence >= table_crop_min_confidence
+            )
             continue
 
         costs = np.full((len(candidates), len(group)), INF, dtype=float)
@@ -154,11 +180,35 @@ def reconcile_detections(
                 continue
             row_index = int(row)
             column_index = int(column)
-            candidates[row_index] = _merge_pair(candidates[row_index], group[column_index])
+            if row_index in merged_general_indices:
+                # A general observation already corroborated by one crop keeps
+                # its bbox/confidence when an overlapping crop also matches.
+                existing = candidates[row_index]
+                incoming = group[column_index]
+                candidates[row_index] = Detection(
+                    bbox=existing.bbox,
+                    confidence=float(existing.confidence),
+                    source=existing.source,
+                    table_id=(
+                        existing.table_id
+                        if existing.table_id is not None
+                        else incoming.table_id
+                    ),
+                    corroborated=True,
+                )
+            else:
+                candidates[row_index] = _merge_pair(
+                    candidates[row_index], group[column_index]
+                )
+                if row_index in general_indices:
+                    merged_general_indices.add(row_index)
             matched_columns.add(column_index)
 
         candidates.extend(
-            detection for index, detection in enumerate(group) if index not in matched_columns
+            detection
+            for index, detection in enumerate(group)
+            if index not in matched_columns
+            and detection.confidence >= table_crop_min_confidence
         )
 
     return candidates

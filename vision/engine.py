@@ -419,6 +419,12 @@ class VisionEngine:
         )
         if not 0.0 <= self._tracking_low_threshold <= self._tracking_high_threshold <= 1.0:
             raise ValueError("require 0 <= tracking_low_threshold <= tracking_high_threshold <= 1")
+        self._table_crop_min_confidence = _finite_number(
+            self._config.get("table_crop_min_confidence", 0.5),
+            "table_crop_min_confidence",
+        )
+        if not 0.0 <= self._table_crop_min_confidence <= 1.0:
+            raise ValueError("table_crop_min_confidence must be between zero and one")
 
         self._matching_threshold = _finite_number(
             self._config.get("matching_threshold", 0.65), "matching_threshold"
@@ -882,6 +888,7 @@ class VisionEngine:
             iou_threshold=self._fusion_iou_threshold,
             containment_threshold=self._fusion_containment_threshold,
             center_threshold=self._fusion_center_threshold,
+            table_crop_min_confidence=self._table_crop_min_confidence,
         )
 
         matches: list[TrackMatch] = zone.tracker.update(detections, timestamp)

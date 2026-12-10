@@ -76,6 +76,7 @@ The existing `vision/config.json` contains a valid example. Relevant fields:
   "target_fps": 5.0,
   "tracking_low_threshold": 0.1,
   "tracking_high_threshold": 0.5,
+  "table_crop_min_confidence": 0.5,
   "matching_threshold": 0.65,
   "lost_seconds": 1.5,
   "min_hits": 2,
@@ -95,8 +96,11 @@ are static configuration; there is no table-surface inference. `region` is the
 occupancy/display geometry, while `detection_region` is the expanded crop sent
 to the external table-person detector (tables, chairs, seated bodies, and
 approach context). When omitted, `detection_region` defaults to `region`.
-Fusion thresholds reconcile same-frame general/crop duplicates; transition
-thresholds control the restricted source-switch recovery pass. `model_path` can point to an RF-DETR Nano
+Fusion thresholds reconcile same-frame general/crop duplicates. Matched pairs
+keep the general detector's bbox and confidence while retaining crop provenance;
+unmatched crop-only detections must meet `table_crop_min_confidence` independently
+of `tracking_high_threshold`. Transition thresholds control the restricted
+source-switch recovery pass. `model_path` can point to an RF-DETR Nano
 checkpoint. If omitted/null, RF-DETR's normal pretrained Nano checkpoint is
 used. `RFDETR_NANO_MODEL` can also supply `model_path`. Do not commit private
 camera credentials, enrolled face/staff embeddings, or model artifacts.

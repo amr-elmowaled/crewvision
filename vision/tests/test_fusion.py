@@ -40,7 +40,96 @@ def test_contained_seated_box_reconciles_with_full_body_box():
     result = reconcile_detections([general(standing)], [table(seated)])
 
     assert len(result) == 1
-    assert result[0].bbox == seated
+    assert result[0].bbox == standing
+    assert result[0].confidence == 0.9
+
+
+def test_low_confidence_crop_match_does_not_demote_general_observation():
+    general_box = (100.0, 100.0, 140.0, 300.0)
+    crop_box = (105.0, 180.0, 145.0, 260.0)
+
+    result = reconcile_detections(
+        [general(general_box, confidence=0.9)],
+        [table(crop_box, confidence=0.2)],
+    )
+
+    assert len(result) == 1
+    assert result[0].bbox == general_box
+    assert result[0].confidence == 0.9
+    assert result[0].corroborated
+
+
+def test_low_confidence_crop_match_preserves_source_for_transition_association():
+    box = (10.0, 10.0, 30.0, 70.0)
+
+    result = reconcile_detections(
+        [general(box, confidence=0.9)],
+        [table(box, table_id="table-transition", confidence=0.2)],
+    )
+
+    assert result[0].source == TABLE_CROP_PERSON_SOURCE
+    assert result[0].table_id == "table-transition"
+
+
+def test_second_overlapping_crop_does_not_replace_corroborated_general_observation():
+    general_box = (100.0, 100.0, 140.0, 300.0)
+    first_crop_box = (105.0, 180.0, 145.0, 260.0)
+    second_crop_box = (102.0, 150.0, 138.0, 280.0)
+
+    result = reconcile_detections(
+        [general(general_box, confidence=0.9)],
+        [
+            table(first_crop_box, table_id="table-1", confidence=0.6),
+            table(second_crop_box, table_id="table-2", confidence=0.95),
+        ],
+    )
+
+    assert len(result) == 1
+    assert result[0].bbox == general_box
+    assert result[0].confidence == 0.9
+    assert result[0].source == TABLE_CROP_PERSON_SOURCE
+    assert result[0].table_id == "table-1"
+    assert result[0].corroborated
+
+
+def test_overlapping_pure_crops_keep_more_confident_crop():
+    first_box = (20.0, 20.0, 40.0, 80.0)
+    second_box = (22.0, 22.0, 42.0, 82.0)
+
+    result = reconcile_detections(
+        [],
+        [
+            table(first_box, table_id="table-1", confidence=0.6),
+            table(second_box, table_id="table-2", confidence=0.9),
+        ],
+    )
+
+    assert len(result) == 1
+    assert result[0].bbox == second_box
+    assert result[0].confidence == 0.9
+
+
+def test_crop_only_detection_below_crop_threshold_is_not_admitted():
+    box = (20.0, 20.0, 40.0, 80.0)
+
+    result = reconcile_detections([], [table(box, confidence=0.49)])
+
+    assert result == []
+
+
+def test_crop_only_detection_uses_configured_threshold_without_score_synthesis():
+    box = (20.0, 20.0, 40.0, 80.0)
+
+    result = reconcile_detections(
+        [],
+        [table(box, confidence=0.2)],
+        table_crop_min_confidence=0.2,
+    )
+
+    assert len(result) == 1
+    assert result[0].bbox == box
+    assert result[0].confidence == 0.2
+    assert not result[0].corroborated
 
 
 def test_adjacent_people_at_a_table_are_not_merged():

@@ -29,6 +29,7 @@
     "target_fps": 5.0,
     "tracking_low_threshold": 0.1,
     "tracking_high_threshold": 0.5,
+    "table_crop_min_confidence": 0.5,
     "matching_threshold": 0.65,
     "lost_seconds": 1.5,
     "min_hits": 2,
