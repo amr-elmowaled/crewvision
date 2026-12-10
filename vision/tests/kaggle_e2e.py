@@ -31,6 +31,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import yaml
+from PIL import Image
 from scipy.optimize import linear_sum_assignment
 
 VISION_DIR = Path(__file__).resolve().parents[1]
@@ -304,7 +305,7 @@ def tables_match(a_boxes, b_boxes) -> bool:
 
 
 def thumb(path: Path):
-    img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    img = cv2.imread(str(path), cv2.IMREAD_REDUCED_GRAYSCALE_8)
     if img is None:
         return None
     return cv2.resize(img, (96, 54)).astype(np.int16)
@@ -317,11 +318,12 @@ def select_sequences(root: Path, names, split: str, min_frames: int, max_runs: i
     # Pre-parse labels for table-signature segmentation (cheap text reads).
     parsed = []
     for p in frames:
-        # Size via header-only decode is not exposed by cv2; read once.
-        img = cv2.imread(str(p))
-        if img is None:
+        # Header-only size read: avoids decoding every training image.
+        try:
+            with Image.open(p) as im:
+                w, h = im.size
+        except Exception:
             continue
-        h, w = img.shape[:2]
         people, tables = parse_labels(label_dir / f"{p.stem}.txt", w, h, names)
         parsed.append({"path": p, "base": base_number(p), "size": (w, h), "people": people, "tables": tables})
     segments: list[list[dict]] = []
@@ -394,7 +396,7 @@ def run(args) -> int:
     if args.mode == "fused":
         table_callback = TemporaryTableYolo(
             model_path=args.yolo_model,
-            device=args.device,
+            device=args.yolo_device or args.device,
             imgsz=args.yolo_imgsz,
             conf=args.yolo_conf,
         )
@@ -427,7 +429,8 @@ def run(args) -> int:
         "crop_margin": args.crop_margin,
     }
 
-    # ---------- Phase 1: still images (valid) ----------
+    # ---------- Phase 1: still images ----------
+    print(f"[{args.mode}] still phase split={args.still_split}", flush=True)
     still_engine = build_engine(
         work_dir, min_hits=1, detector=recording_detector,
         table_callback=table_callback, occupancy_callback=detect_table_occupancy,
@@ -438,8 +441,8 @@ def run(args) -> int:
     derived = defaultdict(int)
     durations: list[float] = []
     try:
-        valid_dir = root / "valid" / "images"
-        label_dir = root / "valid" / "labels"
+        valid_dir = root / args.still_split / "images"
+        label_dir = root / args.still_split / "labels"
         images = sorted(p for p in valid_dir.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES)
         if args.still_limit:
             images = images[: args.still_limit]
@@ -460,6 +463,8 @@ def run(args) -> int:
                 errors.append({"image": image_path.name, "error": f"{type(exc).__name__}: {exc}"})
                 continue
             durations.append(time.perf_counter() - start)
+            if (idx + 1) % 200 == 0:
+                print(f"[{args.mode}] still {idx + 1}/{len(images)}", flush=True)
             preds = scene_people(scene)
             delta, matched_gt, _pairs = match_predictions(
                 [b for _t, b in preds], [g["bbox"] for g in people_gt]
@@ -489,6 +494,7 @@ def run(args) -> int:
                 derived["count_abs_error"] += abs(pc - gc)
         report["still_valid"] = {
             **metric_summary(totals),
+            "split": args.still_split,
             "images": len(images),
             "seated_recall": divide(seated_totals["seated_matched"], seated_totals["seated_gt"]),
             "seated_gt": seated_totals["seated_gt"],
@@ -521,10 +527,12 @@ def run(args) -> int:
     run_infos = []
     seq_durations: list[float] = []
     try:
+        print(f"[{args.mode}] selecting sequences from {args.sequence_split}", flush=True)
         runs = select_sequences(
             root, names, args.sequence_split, args.min_run_frames,
             args.sequence_runs, args.max_frames_per_run,
         )
+        print(f"[{args.mode}] selected {len(runs)} runs lengths={[len(r) for r in runs]}", flush=True)
         for run_idx, run in enumerate(runs):
             first = run[0]
             frame0 = cv2.imread(str(first["path"]))
@@ -666,8 +674,10 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=["rf", "fused"], required=True)
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--yolo-device", default=None)
     parser.add_argument("--work-dir", default="/kaggle/working/e2e")
     parser.add_argument("--output", required=True)
+    parser.add_argument("--still-split", default="test")
     parser.add_argument("--yolo-model", default="yolo26n.pt")
     parser.add_argument("--yolo-imgsz", type=int, default=640)
     parser.add_argument("--yolo-conf", type=float, default=0.1)

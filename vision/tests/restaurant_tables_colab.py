@@ -61,7 +61,11 @@ class TemporaryTableYolo:
 
     def __init__(self, *, model_path: str, device: str, imgsz: int, conf: float):
         self.model_path = model_path
-        self.device = 0 if str(device).startswith("cuda") else str(device)
+        device_str = str(device)
+        if device_str.startswith("cuda"):
+            self.device = int(device_str.split(":", 1)[1]) if ":" in device_str else 0
+        else:
+            self.device = device_str
         self.imgsz = int(imgsz)
         self.conf = float(conf)
         self._model = None
