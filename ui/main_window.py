@@ -12,6 +12,7 @@ from ui.pages.settings_page import SettingsPage
 from ui.pages.staff_page import StaffPage
 from ui.pages.tables_page import TablesPage
 from ui.theme import APP_STYLESHEET
+from ui.widgets.floor_map_2d import FloorMap2DWidget
 from ui.widgets.sidebar import SidebarWidget
 
 
@@ -117,7 +118,11 @@ class CrewVisionMainWindow(QMainWindow):
         staff_page = StaffPage()
         staff_page.navigate_requested.connect(self.navigate_to)
 
+        zone_coverage_map = FloorMap2DWidget()
+        staff_page.set_zone_coverage_widget(zone_coverage_map)
+
         settings_page = SettingsPage()
+        settings_page.mapped_entities_ready.connect(zone_coverage_map.update_mapped_entities)
 
         defaults = {
             "overview": overview_page,

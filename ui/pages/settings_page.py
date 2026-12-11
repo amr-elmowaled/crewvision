@@ -1,13 +1,14 @@
-"""Settings page for Stream Source selection, CV camera config, and upcoming 2D Mapping."""
+"""Settings page for Stream Source selection, CV camera config, and 2D Floor Calibration."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QCursor
+from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QCursor, QFont, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -17,6 +18,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -24,7 +26,11 @@ from PyQt6.QtWidgets import (
 
 from ui.theme import Colors
 from ui.widgets.cards import CardFrame, CleanComboBox, IconBadge, StatusPill
+from ui.widgets.floor_map_2d import FloorMap2DWidget, MappedStaff2D, MappedTable2D
 from ui.widgets.simple_stream_window import SimpleStreamGeneratorWindow
+from vision.floor_mapper import FloorMapper
+from vision.simple_stream_generator import CameraProjection3D
+from vision.vision_objects import Scene, VStaff
 
 _DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "vision" / "config.json"
 
@@ -83,7 +89,6 @@ class _SourceTagCard(QFrame):
 
         self._state_lbl = QLabel("Select")
         layout.addWidget(self._state_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
-
         self.set_selected(False)
 
     def set_selected(self, selected: bool) -> None:
@@ -112,11 +117,126 @@ class _SourceTagCard(QFrame):
         super().mouseReleaseEvent(event)
 
 
+class _CalibrationCanvasWidget(QWidget):
+    """Interactive 800x450 camera frame for picking 4 floor corners (TL -> TR -> BR -> BL)."""
+
+    points_changed = pyqtSignal(list)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._frame_w = 800.0
+        self._frame_h = 450.0
+        self._ref_cam = CameraProjection3D(800, 450)
+        self._points: list[tuple[float, float]] = []
+        self.setMinimumSize(320, 195)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
+
+    def set_points(self, pts: list[list[float]] | list[tuple[float, float]]) -> None:
+        self._points = [(float(p[0]), float(p[1])) for p in pts[:4]]
+        self.update()
+        self.points_changed.emit(self.points())
+
+    def points(self) -> list[list[float]]:
+        return [[p[0], p[1]] for p in self._points]
+
+    def clear_points(self) -> None:
+        self._points.clear()
+        self.update()
+        self.points_changed.emit([])
+
+    def auto_fill_generator_corners(self) -> None:
+        """Populate the 4 corners of the 8m x 6m floor in the 3D Simple Stream Generator."""
+        fw, fd = self._ref_cam.floor_w_m, self._ref_cam.floor_d_m
+        corners = [
+            self._ref_cam.project_point(0.0, fd, 0.0),   # 1: Far-Left (TL)
+            self._ref_cam.project_point(fw, fd, 0.0),    # 2: Far-Right (TR)
+            self._ref_cam.project_point(fw, 0.0, 0.0),   # 3: Near-Right (BR)
+            self._ref_cam.project_point(0.0, 0.0, 0.0),  # 4: Near-Left (BL)
+        ]
+        self.set_points([[round(u, 1), round(v, 1)] for u, v in corners])
+
+    def _frame_rect(self) -> tuple[QRectF, float]:
+        avail_w = max(120.0, self.width() - 8.0)
+        avail_h = max(80.0, self.height() - 8.0)
+        scale = min(avail_w / self._frame_w, avail_h / self._frame_h)
+        w, h = self._frame_w * scale, self._frame_h * scale
+        ox = (self.width() - w) / 2.0
+        oy = (self.height() - h) / 2.0
+        return QRectF(ox, oy, w, h), scale
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            rect, scale = self._frame_rect()
+            if rect.contains(event.position()):
+                u = (event.position().x() - rect.left()) / scale
+                v = (event.position().y() - rect.top()) / scale
+                if len(self._points) >= 4:
+                    self._points.clear()
+                self._points.append((round(u, 1), round(v, 1)))
+                self.update()
+                self.points_changed.emit(self.points())
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect, scale = self._frame_rect()
+
+        painter.setPen(QPen(QColor("#334155"), 1.6))
+        painter.setBrush(QColor("#0B1220"))
+        painter.drawRoundedRect(rect, 8.0, 8.0)
+        painter.setClipRect(rect)
+
+        # Reference perspective floor trapezoid
+        fw, fd = self._ref_cam.floor_w_m, self._ref_cam.floor_d_m
+        ref_pts = [
+            self._ref_cam.project_point(0.0, fd, 0.0),
+            self._ref_cam.project_point(fw, fd, 0.0),
+            self._ref_cam.project_point(fw, 0.0, 0.0),
+            self._ref_cam.project_point(0.0, 0.0, 0.0),
+        ]
+        ref_poly = QPolygonF([QPointF(rect.left() + u * scale, rect.top() + v * scale) for u, v in ref_pts])
+        painter.setPen(QPen(QColor("#334155"), 1.2))
+        painter.setBrush(QColor("#162033"))
+        painter.drawPolygon(ref_poly)
+
+        # Selected polygon & numbered corner handles
+        c_pts = [QPointF(rect.left() + u * scale, rect.top() + v * scale) for u, v in self._points]
+        if len(c_pts) >= 2:
+            painter.setPen(QPen(QColor(Colors.TEAL), 2.0))
+            painter.setBrush(QColor(15, 157, 138, 45) if len(c_pts) == 4 else Qt.BrushStyle.NoBrush)
+            if len(c_pts) == 4:
+                painter.drawPolygon(QPolygonF(c_pts))
+            else:
+                for i in range(len(c_pts) - 1):
+                    painter.drawLine(c_pts[i], c_pts[i + 1])
+
+        labels = ["1: TL", "2: TR", "3: BR", "4: BL"]
+        for i, pt in enumerate(c_pts):
+            painter.setPen(QPen(QColor("#FFFFFF"), 1.5))
+            painter.setBrush(QColor(Colors.TEAL))
+            painter.drawEllipse(pt, 5.5, 5.5)
+            painter.setPen(QColor("#CCFBF1"))
+            painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+            painter.drawText(QPointF(pt.x() + 7.0, pt.y() - 4.0), labels[i])
+
+        painter.setPen(QColor("#94A3B8"))
+        painter.setFont(QFont("Segoe UI", 8))
+        painter.drawText(
+            rect.adjusted(10, 6, -10, -6),
+            Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft,
+            f"Click 4 floor corners (TL → TR → BR → BL) · Selected: {len(self._points)}/4",
+        )
+        painter.end()
+
+
 class SettingsPage(QWidget):
-    """Abdullah's Settings page controlling Stream Source (CV Team vs Simple Generator) and 2D setup."""
+    """Abdullah's Settings page controlling Stream Source, CV camera config, and 2D Mapping."""
 
     stream_source_changed = pyqtSignal(str)  # "cv_engine" | "simple_generator"
     generator_scene_ready = pyqtSignal(object)
+    mapped_entities_ready = pyqtSignal(list, list, float, float)  # tables, staff, w_m, h_m
 
     def __init__(self, config_path: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -124,6 +244,7 @@ class SettingsPage(QWidget):
         self._config_path = config_path or _DEFAULT_CONFIG_PATH
         self._source_mode = "cv_engine"
         self._generator_window: SimpleStreamGeneratorWindow | None = None
+        self.floor_mapper = FloorMapper(floor_width_m=8.0, floor_height_m=6.0)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -143,7 +264,7 @@ class SettingsPage(QWidget):
 
         self._build_header()
         self._build_stream_source_section()
-        self._build_2d_mapping_placeholder()
+        self._build_2d_mapping_section()
         self._root.addStretch(1)
 
         self._load_config()
@@ -166,7 +287,6 @@ class SettingsPage(QWidget):
 
         self._active_pill = StatusPill("● Source: CV Team Engine", active=True)
         header.addWidget(self._active_pill)
-
         self._root.addLayout(header)
 
     def _build_stream_source_section(self) -> None:
@@ -186,7 +306,6 @@ class SettingsPage(QWidget):
         layout.addWidget(sec_title)
         layout.addWidget(sec_sub)
 
-        # Two source tag cards
         tags_row = QHBoxLayout()
         tags_row.setSpacing(12)
 
@@ -210,7 +329,7 @@ class SettingsPage(QWidget):
         tags_row.addWidget(self._gen_tag, stretch=1)
         layout.addLayout(tags_row)
 
-        # CV Team Input Config panel (active when source == cv_engine)
+        # CV Team Input Config panel
         self._cv_panel = QFrame()
         self._cv_panel.setStyleSheet(
             f"QFrame {{ background-color: {Colors.BG_SUBTLE}; border: 1px solid {Colors.BORDER}; border-radius: 10px; }}"
@@ -277,7 +396,6 @@ class SettingsPage(QWidget):
 
         layout.addWidget(self._cv_panel)
 
-        # Simple Generator active panel
         self._gen_panel = QFrame()
         self._gen_panel.setStyleSheet(
             f"QFrame {{ background-color: {Colors.TEAL_LIGHT}; border: 1px solid {Colors.TEAL_BORDER}; border-radius: 10px; }}"
@@ -288,7 +406,7 @@ class SettingsPage(QWidget):
 
         gp_lbl = QLabel(
             "Simple Stream Generator is selected (15 Scenes/sec). "
-            "Use the generator window to test Right Table (2 persons), Left Table (1 person), and 2 walking staff."
+            "Incoming scenes are projected onto the 2D Floor Map below in real time."
         )
         gp_lbl.setWordWrap(True)
         gp_lbl.setStyleSheet(f"color: {Colors.TEAL_TEXT}; font-size: 12px; font-weight: 500; border: none;")
@@ -303,26 +421,157 @@ class SettingsPage(QWidget):
         layout.addWidget(self._gen_panel)
         self._root.addWidget(card)
 
-    def _build_2d_mapping_placeholder(self) -> None:
+    def _build_2d_mapping_section(self) -> None:
         card = CardFrame()
         layout = QVBoxLayout(card)
         layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(8)
+        layout.setSpacing(12)
 
-        title = QLabel("2. 2D Floor Mapping & Table Calibration (Next Step)")
+        hdr = QHBoxLayout()
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        title = QLabel("2. 2D Floor Mapping & Homography Calibration")
         title.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; font-size: 16px; font-weight: 700; border: none;")
         sub = QLabel(
-            "Reserved for 4-point floor homography calibration, real-world dimensions (meters), and table zone setup."
+            "Click 4 floor corners in the camera view (TL → TR → BR → BL), enter floor dimensions in meters, "
+            "and calibrate to project live detections onto the 2D floor map."
         )
+        sub.setWordWrap(True)
         sub.setStyleSheet(f"color: {Colors.TEXT_MUTED}; font-size: 12px; border: none;")
-        layout.addWidget(title)
-        layout.addWidget(sub)
+        title_col.addWidget(title)
+        title_col.addWidget(sub)
+        hdr.addLayout(title_col, stretch=1)
+
+        self._cal_status_lbl = QLabel("Not Calibrated")
+        self._cal_status_lbl.setStyleSheet(
+            f"background-color: {Colors.AMBER_LIGHT}; color: {Colors.AMBER_TEXT}; "
+            "border-radius: 8px; padding: 4px 10px; font-size: 11px; font-weight: 700; border: none;"
+        )
+        hdr.addWidget(self._cal_status_lbl, alignment=Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(hdr)
+
+        # Split: Left (4-point camera picker + controls) | Right (Live 2D Floor Map)
+        split = QHBoxLayout()
+        split.setSpacing(14)
+
+        left_col = QVBoxLayout()
+        left_col.setSpacing(8)
+        self._cal_canvas = _CalibrationCanvasWidget()
+        left_col.addWidget(self._cal_canvas, stretch=1)
+
+        dim_row = QHBoxLayout()
+        dim_row.setSpacing(8)
+
+        dim_row.addWidget(QLabel("Width (m):"))
+        self._floor_w_spin = QDoubleSpinBox()
+        self._floor_w_spin.setRange(1.0, 100.0)
+        self._floor_w_spin.setSingleStep(0.5)
+        self._floor_w_spin.setValue(8.0)
+        dim_row.addWidget(self._floor_w_spin)
+
+        dim_row.addWidget(QLabel("Length (m):"))
+        self._floor_h_spin = QDoubleSpinBox()
+        self._floor_h_spin.setRange(1.0, 100.0)
+        self._floor_h_spin.setSingleStep(0.5)
+        self._floor_h_spin.setValue(6.0)
+        dim_row.addWidget(self._floor_h_spin)
+        dim_row.addStretch(1)
+        left_col.addLayout(dim_row)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        auto_btn = QPushButton("Auto-Fill 3D Generator Corners")
+        auto_btn.setObjectName("OutlineButton")
+        auto_btn.clicked.connect(self._on_auto_fill_and_calibrate)
+
+        clear_btn = QPushButton("Clear")
+        clear_btn.setObjectName("OutlineButton")
+        clear_btn.clicked.connect(self._cal_canvas.clear_points)
+
+        cal_btn = QPushButton("Calibrate & Save")
+        cal_btn.setObjectName("PrimaryButton")
+        cal_btn.clicked.connect(self._on_calibrate_and_save)
+
+        btn_row.addWidget(auto_btn)
+        btn_row.addWidget(clear_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(cal_btn)
+        left_col.addLayout(btn_row)
+
+        right_col = QVBoxLayout()
+        right_col.setSpacing(6)
+        preview_lbl = QLabel("Live 2D Floor Map Preview (Meters)")
+        preview_lbl.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; font-size: 13px; font-weight: 700; border: none;")
+        right_col.addWidget(preview_lbl)
+
+        self._map_preview = FloorMap2DWidget()
+        right_col.addWidget(self._map_preview, stretch=1)
+
+        split.addLayout(left_col, stretch=11)
+        split.addLayout(right_col, stretch=9)
+        layout.addLayout(split)
 
         self._root.addWidget(card)
 
+    def _on_auto_fill_and_calibrate(self) -> None:
+        self._cal_canvas.auto_fill_generator_corners()
+        self._floor_w_spin.setValue(8.0)
+        self._floor_h_spin.setValue(6.0)
+        self._calibrate_from_ui(save=True)
+
+    def _on_calibrate_and_save(self) -> None:
+        self._calibrate_from_ui(save=True)
+
+    def _calibrate_from_ui(self, save: bool = True) -> None:
+        pts = self._cal_canvas.points()
+        if len(pts) < 4:
+            QMessageBox.warning(self, "Calibration", "Please select 4 floor corner points first.")
+            return
+        w_m = self._floor_w_spin.value()
+        h_m = self._floor_h_spin.value()
+        self.floor_mapper.calibrate(pts, w_m, h_m)
+        if save:
+            self.floor_mapper.save_to_config(self._config_path)
+        self._cal_status_lbl.setText(f"● Calibrated ({w_m:.1f}m × {h_m:.1f}m)")
+        self._cal_status_lbl.setStyleSheet(
+            "background-color: #DCFCE7; color: #15803D; "
+            "border-radius: 8px; padding: 4px 10px; font-size: 11px; font-weight: 700; border: none;"
+        )
+        self._map_preview.set_floor_dimensions(w_m, h_m, calibrated=True)
+
+    def _on_scene_received(self, scene: Scene) -> None:
+        """Project incoming Scene detections onto the 2D floor map and notify listeners."""
+        self.generator_scene_ready.emit(scene)
+        if not self.floor_mapper.is_calibrated():
+            return
+
+        mapped_tables: list[MappedTable2D] = []
+        for tbl in scene.get_tables():
+            _, _, nx, ny = self.floor_mapper.map_detection(
+                tbl.get_coordinates(), tbl.get_dimensions(), track_id=None, smooth=False
+            )
+            mapped_tables.append(MappedTable2D(tbl.get_id(), nx, ny, len(tbl.get_occupants())))
+
+        mapped_staff: list[MappedStaff2D] = []
+        for person in scene.get_persons():
+            if isinstance(person, VStaff):
+                xm, ym, nx, ny = self.floor_mapper.map_detection(
+                    person.get_coordinates(),
+                    person.get_dimensions(),
+                    track_id=person.get_track_id(),
+                    smooth=True,
+                )
+                mapped_staff.append(MappedStaff2D(person.get_staff_id(), xm, ym, nx, ny))
+
+        self._map_preview.update_mapped_entities(
+            mapped_tables, mapped_staff, self.floor_mapper.floor_width_m, self.floor_mapper.floor_height_m
+        )
+        self.mapped_entities_ready.emit(
+            mapped_tables, mapped_staff, self.floor_mapper.floor_width_m, self.floor_mapper.floor_height_m
+        )
+
     def _on_cv_input_type_changed(self, text: str) -> None:
-        is_video = "Video" in text
-        self._video_row_widget.setEnabled(is_video)
+        self._video_row_widget.setEnabled("Video" in text)
 
     def _on_browse_video(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -344,6 +593,9 @@ class SettingsPage(QWidget):
 
         if is_gen:
             self._active_pill.set_state("● Source: Simple Generator (15 FPS)", True)
+            if not self.floor_mapper.is_calibrated():
+                self._cal_canvas.auto_fill_generator_corners()
+                self._calibrate_from_ui(save=False)
             if open_generator:
                 self.open_generator_window()
         else:
@@ -355,34 +607,39 @@ class SettingsPage(QWidget):
         """Open (or focus) the secondary Simple Stream Generator GUI window."""
         if self._generator_window is None:
             self._generator_window = SimpleStreamGeneratorWindow()
-            self._generator_window.scene_generated.connect(self.generator_scene_ready.emit)
+            self._generator_window.scene_generated.connect(self._on_scene_received)
         self._generator_window.show()
         self._generator_window.raise_()
         self._generator_window.activateWindow()
         return self._generator_window
 
     def source_mode(self) -> str:
-        """Return currently selected stream source ('cv_engine' or 'simple_generator')."""
         return self._source_mode
 
     def _load_config(self) -> None:
-        if not self._config_path.exists():
-            return
-        try:
-            data = json.loads(self._config_path.read_text(encoding="utf-8"))
-        except Exception:
-            return
-        zones = data.get("zones") or []
-        if zones:
-            z0 = zones[0]
-            self._zone_spin.setValue(int(z0.get("zone_id", 51)))
-            self._ip_edit.setText(str(z0.get("camera_ip", "192.168.1.100")))
-            self._port_spin.setValue(int(z0.get("camera_port", 554)))
-            self._stream_edit.setText(str(z0.get("stream", "stream1")))
-        self._user_edit.setText(str(data.get("username", "admin")))
-        self._pass_edit.setText(str(data.get("password", "password")))
-        if data.get("video_path"):
-            self._video_path_edit.setText(str(data["video_path"]))
+        if self._config_path.exists():
+            try:
+                data = json.loads(self._config_path.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+            zones = data.get("zones") or []
+            if zones:
+                z0 = zones[0]
+                self._zone_spin.setValue(int(z0.get("zone_id", 51)))
+                self._ip_edit.setText(str(z0.get("camera_ip", "192.168.1.100")))
+                self._port_spin.setValue(int(z0.get("camera_port", 554)))
+                self._stream_edit.setText(str(z0.get("stream", "stream1")))
+            self._user_edit.setText(str(data.get("username", "admin")))
+            self._pass_edit.setText(str(data.get("password", "password")))
+            if data.get("video_path"):
+                self._video_path_edit.setText(str(data["video_path"]))
+
+        if self.floor_mapper.load_from_config(self._config_path):
+            self._cal_canvas.set_points(self.floor_mapper.camera_points)
+            self._floor_w_spin.setValue(self.floor_mapper.floor_width_m)
+            self._floor_h_spin.setValue(self.floor_mapper.floor_height_m)
+            self._calibrate_from_ui(save=False)
+
         self._on_cv_input_type_changed(self._input_type_combo.currentText())
 
     def _save_config(self) -> None:
