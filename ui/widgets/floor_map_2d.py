@@ -28,8 +28,17 @@ class MappedStaff2D:
     norm_y: float
 
 
+@dataclass(frozen=True)
+class MappedCustomer2D:
+    track_id: int
+    x_m: float
+    y_m: float
+    norm_x: float
+    norm_y: float
+
+
 class FloorMap2DWidget(QWidget):
-    """Top-down 2D floor plan displaying calibrated meter grid, mapped tables, and staff."""
+    """Top-down 2D floor plan displaying calibrated meter grid, configured tables, customers, and staff."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -37,6 +46,7 @@ class FloorMap2DWidget(QWidget):
         self._height_m = 6.0
         self._tables: list[MappedTable2D] = []
         self._staff: list[MappedStaff2D] = []
+        self._customers: list[MappedCustomer2D] = []
         self._calibrated = False
 
         self.setMinimumSize(220, 155)
@@ -54,6 +64,7 @@ class FloorMap2DWidget(QWidget):
         staff: list[MappedStaff2D],
         width_m: float | None = None,
         height_m: float | None = None,
+        customers: list[MappedCustomer2D] | None = None,
     ) -> None:
         if width_m is not None:
             self._width_m = max(0.5, width_m)
@@ -62,6 +73,7 @@ class FloorMap2DWidget(QWidget):
         self._calibrated = True
         self._tables = list(tables)
         self._staff = list(staff)
+        self._customers = list(customers) if customers is not None else []
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -116,6 +128,14 @@ class FloorMap2DWidget(QWidget):
             painter.setPen(QColor("#FFFFFF") if tbl.occupants_count > 0 else QColor("#334155"))
             painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
             painter.drawText(trect, Qt.AlignmentFlag.AlignCenter, f"T{tbl.table_id:02d} ({tbl.occupants_count})")
+
+        # Customers (dots)
+        for cust in self._customers:
+            cx = floor_rect.left() + cust.norm_x * fw
+            cy = floor_rect.top() + cust.norm_y * fh
+            painter.setPen(QPen(QColor("#FFFFFF"), 1.5))
+            painter.setBrush(QColor("#A855F7"))
+            painter.drawEllipse(QPointF(cx, cy), 6.5, 6.5)
 
         # Staff markers
         for idx, st in enumerate(self._staff):

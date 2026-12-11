@@ -10,7 +10,32 @@
                 700,
                 900
             ],
-            "stream": "stream1"
+            "stream": "stream1",
+            "zone_name": "Main Hall",
+            "tables": [],
+            "calibration": {
+                "camera_points": [
+                    [
+                        192.8,
+                        158.4
+                    ],
+                    [
+                        607.2,
+                        158.4
+                    ],
+                    [
+                        809.3,
+                        374.2
+                    ],
+                    [
+                        -9.3,
+                        374.2
+                    ]
+                ],
+                "floor_width_m": 8.0,
+                "floor_height_m": 6.0
+            },
+            "input_type": "RTSP Camera Stream"
         }
     ],
     "username": "admin",
@@ -36,5 +61,6 @@
         ],
         "floor_width_m": 8.0,
         "floor_height_m": 6.0
-    }
+    },
+    "stream_source": "simple_generator"
 }
