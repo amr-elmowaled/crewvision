@@ -6,6 +6,8 @@
             "camera_port": 554,
             "frame_region": [200, 300, 700, 900],
             "stream": "stream1",
+            "zone_name": "Main Hall",
+            "input_type": "RTSP Camera Stream",
             "tables": [
                 {
                     "table_id": "51-table-1",
@@ -15,7 +17,17 @@
                     "table_id": "51-table-2",
                     "region": [450, 500, 120, 120]
                 }
-            ]
+            ],
+            "calibration": {
+                "camera_points": [
+                    [192.8, 158.4],
+                    [607.2, 158.4],
+                    [809.3, 374.2],
+                    [-9.3, 374.2]
+                ],
+                "floor_width_m": 8.0,
+                "floor_height_m": 6.0
+            }
         }
     ],
     "username": "admin",
@@ -30,5 +42,16 @@
     "matching_threshold": 0.65,
     "lost_seconds": 1.5,
     "min_hits": 2,
-    "reid_interval_seconds": 1.0
+    "reid_interval_seconds": 1.0,
+    "calibration": {
+        "camera_points": [
+            [192.8, 158.4],
+            [607.2, 158.4],
+            [809.3, 374.2],
+            [-9.3, 374.2]
+        ],
+        "floor_width_m": 8.0,
+        "floor_height_m": 6.0
+    },
+    "stream_source": "simple_generator"
 }

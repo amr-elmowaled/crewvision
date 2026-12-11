@@ -197,6 +197,47 @@ class AnalyticsSnapshot:
     comparison_label: str = "vs previous week"
 
 
+@dataclass(frozen=True)
+class ZonePresenceSegment:
+    """Single continuous observed-presence interval in a zone (24h float hours)."""
+
+    zone: str
+    start_hour: float
+    end_hour: float
+
+
+@dataclass(frozen=True)
+class StaffMemberDetail:
+    """Detailed status and timeline intervals for one staff member on StaffPage."""
+
+    staff_id: str
+    name: str
+    initials: str
+    role: str
+    current_zone: str
+    service_visits: int | None
+    on_floor: bool
+    first_observed: str
+    tables_visited: int
+    avatar_color: str
+    timeline_segments: list[ZonePresenceSegment] = field(default_factory=list)
+
+
+@dataclass
+class StaffSnapshot:
+    """Complete view state consumed by StaffPage."""
+
+    branch_name: str
+    period: str
+    registered_staff: int
+    on_floor_now: int
+    service_visits_today: int
+    assigned_zones: int
+    members: list[StaffMemberDetail] = field(default_factory=list)
+    zones_order: list[str] = field(default_factory=lambda: ["Main Hall", "Service Counter", "Terrace"])
+    selected_staff_id: str = "ST-001"
+
+
 class SampleDataProvider:
     """Provides mockup-aligned sample snapshots prior to live VisionEngine/PostgreSQL hookup."""
 
@@ -490,4 +531,161 @@ class SampleDataProvider:
             most_occupied_summary=cfg["most"],
             period_caption=cfg["period_caption"],
             comparison_label=cfg["comparison_label"],
+        )
+
+    @staticmethod
+    def get_staff(period: str = "Today") -> StaffSnapshot:
+        scale = 1.0 if period == "Today" else (0.85 if period == "Yesterday" else 0.55)
+        members = [
+            StaffMemberDetail(
+                staff_id="ST-001",
+                name="Ahmed Hassan",
+                initials="AH",
+                role="Waiter",
+                current_zone="Main Hall",
+                service_visits=max(1, int(round(32 * scale))),
+                on_floor=True,
+                first_observed="10:02 AM",
+                tables_visited=max(1, int(round(18 * scale))),
+                avatar_color="#0F9D8A",
+                timeline_segments=[
+                    ZonePresenceSegment("Main Hall", 10.0, 11.75),
+                    ZonePresenceSegment("Service Counter", 10.55, 11.25),
+                    ZonePresenceSegment("Terrace", 11.35, 12.35),
+                    ZonePresenceSegment("Main Hall", 12.75, 14.30),
+                    ZonePresenceSegment("Terrace", 13.50, 15.25),
+                    ZonePresenceSegment("Main Hall", 14.75, 16.0),
+                ],
+            ),
+            StaffMemberDetail(
+                staff_id="ST-002",
+                name="Omar Ali",
+                initials="OA",
+                role="Waiter",
+                current_zone="Terrace",
+                service_visits=max(1, int(round(28 * scale))),
+                on_floor=True,
+                first_observed="10:08 AM",
+                tables_visited=max(1, int(round(15 * scale))),
+                avatar_color="#2563EB",
+                timeline_segments=[
+                    ZonePresenceSegment("Terrace", 10.15, 12.40),
+                    ZonePresenceSegment("Service Counter", 11.80, 12.20),
+                    ZonePresenceSegment("Main Hall", 12.50, 13.45),
+                    ZonePresenceSegment("Terrace", 13.60, 15.85),
+                ],
+            ),
+            StaffMemberDetail(
+                staff_id="ST-003",
+                name="Sara Mostafa",
+                initials="SM",
+                role="Waiter",
+                current_zone="Main Hall",
+                service_visits=max(1, int(round(26 * scale))),
+                on_floor=True,
+                first_observed="10:15 AM",
+                tables_visited=max(1, int(round(14 * scale))),
+                avatar_color="#0F766E",
+                timeline_segments=[
+                    ZonePresenceSegment("Main Hall", 10.25, 13.10),
+                    ZonePresenceSegment("Service Counter", 12.60, 13.30),
+                    ZonePresenceSegment("Main Hall", 13.50, 16.0),
+                ],
+            ),
+            StaffMemberDetail(
+                staff_id="ST-004",
+                name="Karim Adel",
+                initials="KA",
+                role="Waiter",
+                current_zone="Terrace",
+                service_visits=max(1, int(round(24 * scale))),
+                on_floor=True,
+                first_observed="10:20 AM",
+                tables_visited=max(1, int(round(13 * scale))),
+                avatar_color="#D97706",
+                timeline_segments=[
+                    ZonePresenceSegment("Terrace", 10.35, 12.80),
+                    ZonePresenceSegment("Service Counter", 12.90, 13.35),
+                    ZonePresenceSegment("Terrace", 13.45, 15.70),
+                ],
+            ),
+            StaffMemberDetail(
+                staff_id="ST-005",
+                name="Nour Ahmed",
+                initials="NA",
+                role="Host",
+                current_zone="Entrance",
+                service_visits=None,
+                on_floor=True,
+                first_observed="09:55 AM",
+                tables_visited=0,
+                avatar_color="#7C3AED",
+                timeline_segments=[
+                    ZonePresenceSegment("Main Hall", 10.0, 11.20),
+                    ZonePresenceSegment("Service Counter", 12.10, 12.55),
+                    ZonePresenceSegment("Main Hall", 13.20, 15.60),
+                ],
+            ),
+            StaffMemberDetail(
+                staff_id="ST-006",
+                name="Youssef Samir",
+                initials="YS",
+                role="Supervisor",
+                current_zone="Main Hall",
+                service_visits=None,
+                on_floor=True,
+                first_observed="10:00 AM",
+                tables_visited=0,
+                avatar_color="#475569",
+                timeline_segments=[
+                    ZonePresenceSegment("Main Hall", 10.0, 12.0),
+                    ZonePresenceSegment("Service Counter", 12.0, 12.60),
+                    ZonePresenceSegment("Terrace", 12.70, 14.10),
+                    ZonePresenceSegment("Main Hall", 14.20, 16.0),
+                ],
+            ),
+            StaffMemberDetail(
+                staff_id="ST-007",
+                name="Jana Samir",
+                initials="JS",
+                role="Waiter",
+                current_zone="Off Floor",
+                service_visits=max(1, int(round(18 * scale))),
+                on_floor=False,
+                first_observed="10:05 AM",
+                tables_visited=max(1, int(round(10 * scale))),
+                avatar_color="#0284C7",
+                timeline_segments=[
+                    ZonePresenceSegment("Main Hall", 10.10, 12.30),
+                    ZonePresenceSegment("Service Counter", 11.50, 11.95),
+                ],
+            ),
+            StaffMemberDetail(
+                staff_id="ST-008",
+                name="Ramy Diab",
+                initials="RD",
+                role="Waiter",
+                current_zone="Off Floor",
+                service_visits=max(1, int(round(14 * scale))),
+                on_floor=False,
+                first_observed="10:30 AM",
+                tables_visited=max(1, int(round(8 * scale))),
+                avatar_color="#059669",
+                timeline_segments=[
+                    ZonePresenceSegment("Terrace", 10.50, 13.15),
+                ],
+            ),
+        ]
+        on_floor = sum(1 for m in members if m.on_floor)
+        total_visits = sum(m.service_visits or 0 for m in members)
+        return StaffSnapshot(
+            branch_name="Downtown Branch",
+            period=period,
+            registered_staff=len(members),
+            on_floor_now=on_floor,
+            service_visits_today=total_visits,
+            assigned_zones=3,
+            members=members,
+            zones_order=["Main Hall", "Service Counter", "Terrace"],
+            selected_staff_id="ST-001",
         )

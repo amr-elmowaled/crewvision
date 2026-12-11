@@ -149,6 +149,38 @@ QPushButton#OutlineButton:pressed {{
     background-color: {Colors.TEAL_SOFT};
 }}
 
+QPushButton#PrimaryButton {{
+    background-color: {Colors.TEAL};
+    color: #FFFFFF;
+    border: 1px solid {Colors.TEAL};
+    border-radius: 8px;
+    padding: 7px 14px;
+    font-size: 13px;
+    font-weight: 600;
+}}
+
+QPushButton#PrimaryButton:hover {{
+    background-color: {Colors.TEAL_HOVER};
+    border-color: {Colors.TEAL_HOVER};
+}}
+
+QPushButton#PrimaryButton:pressed {{
+    background-color: {Colors.TEAL_TEXT};
+}}
+
+QLineEdit {{
+    background-color: {Colors.BG_SURFACE};
+    color: {Colors.TEXT_PRIMARY};
+    border: 1px solid {Colors.BORDER};
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 13px;
+}}
+
+QLineEdit:focus {{
+    border-color: {Colors.TEAL};
+}}
+
 QFrame#CardFrame {{
     background-color: {Colors.BG_SURFACE};
     border: 1px solid {Colors.BORDER};
@@ -295,6 +327,37 @@ def paint_vector_icon(
         tray.lineTo(x + w * 0.84, y + h * 0.84)
         tray.lineTo(x + w * 0.84, y + h * 0.64)
         painter.drawPath(tray)
+    elif icon_name == "walking":
+        painter.drawEllipse(QRectF(cx - w * 0.04, y + h * 0.12, w * 0.22, h * 0.22))
+        painter.drawLine(QPointF(cx + w * 0.04, y + h * 0.36), QPointF(cx - w * 0.04, y + h * 0.60))
+        painter.drawLine(QPointF(cx - w * 0.18, y + h * 0.50), QPointF(cx + w * 0.02, y + h * 0.40))
+        painter.drawLine(QPointF(cx + w * 0.02, y + h * 0.40), QPointF(cx + w * 0.24, y + h * 0.52))
+        painter.drawLine(QPointF(cx - w * 0.04, y + h * 0.60), QPointF(cx - w * 0.22, y + h * 0.86))
+        painter.drawLine(QPointF(cx - w * 0.04, y + h * 0.60), QPointF(cx + w * 0.18, y + h * 0.86))
+    elif icon_name == "layers":
+        top = QPainterPath()
+        top.moveTo(cx, y + h * 0.14)
+        top.lineTo(x + w * 0.86, y + h * 0.34)
+        top.lineTo(cx, y + h * 0.54)
+        top.lineTo(x + w * 0.14, y + h * 0.34)
+        top.closeSubpath()
+        painter.drawPath(top)
+        mid = QPainterPath()
+        mid.moveTo(x + w * 0.14, y + h * 0.54)
+        mid.lineTo(cx, y + h * 0.72)
+        mid.lineTo(x + w * 0.86, y + h * 0.54)
+        painter.drawPath(mid)
+        bot = QPainterPath()
+        bot.moveTo(x + w * 0.14, y + h * 0.70)
+        bot.lineTo(cx, y + h * 0.88)
+        bot.lineTo(x + w * 0.86, y + h * 0.70)
+        painter.drawPath(bot)
+    elif icon_name == "search":
+        painter.drawEllipse(QRectF(x + w * 0.14, y + h * 0.14, w * 0.52, h * 0.52))
+        painter.drawLine(QPointF(x + w * 0.59, y + h * 0.59), QPointF(x + w * 0.86, y + h * 0.86))
+    elif icon_name == "plus":
+        painter.drawLine(QPointF(cx, y + h * 0.20), QPointF(cx, y + h * 0.80))
+        painter.drawLine(QPointF(x + w * 0.20, cy), QPointF(x + w * 0.80, cy))
 
     painter.restore()
 
