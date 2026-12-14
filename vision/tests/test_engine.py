@@ -11,9 +11,9 @@ import pytest
 VISION_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(VISION_DIR))
 
-from contracts import Detection  # noqa: E402
+from contracts import Detection, StaffObservation  # noqa: E402
 from engine import _SHUTDOWN_SENTINEL, VisionEngine, _PendingFrame  # noqa: E402
-from vision_objects import Scene, VStaff, VTable  # noqa: E402
+from vision_objects import Scene, VPerson, VStaff  # noqa: E402
 
 
 class FakeDetector:
@@ -46,6 +46,18 @@ def make_config(tmp_path, **overrides):
         "target_fps": 5.0,
         "min_hits": 2,
         "reid_interval_seconds": 1.0,
+        "reid": {
+            "confirm_matches": 1,
+            "confirm_window_seconds": 2.0,
+            "switch_matches": 1,
+            "clear_no_matches": 1,
+            "nonstaff_no_matches": 2,
+            "acquisition_interval_seconds": 0.25,
+            "unknown_interval_seconds": 1.0,
+            "known_refresh_interval_seconds": 3.0,
+            "nonstaff_interval_seconds": 15.0,
+            "failure_backoff_seconds": 2.0,
+        },
         **overrides,
     }
     path = tmp_path / "config.json"
@@ -53,13 +65,12 @@ def make_config(tmp_path, **overrides):
     return path
 
 
-def make_engine(tmp_path, detector, buffer_limit=500, **callbacks):
+def make_engine(tmp_path, detector, buffer_limit=500, config_overrides=None, **callbacks):
     return VisionEngine(
-        make_config(tmp_path),
+        make_config(tmp_path, **(config_overrides or {})),
         buffer_limit=buffer_limit,
         detector=detector,
         identify_staff=callbacks.get("identify_staff", lambda request: {}),
-        detect_table_occupancy=callbacks.get("detect_table_occupancy", lambda request: {}),
     )
 
 
@@ -73,53 +84,52 @@ def process(engine, timestamp, image=None):
     return engine._process_zone(zone, pending)
 
 
-def test_staff_crop_and_occupancy_handoffs_receive_required_data(tmp_path):
+def test_staff_handoff_receives_due_crops_and_emits_identity_state(tmp_path):
     identification_requests = []
-    occupancy_requests = []
 
     def identify_staff(request):
         identification_requests.append(request)
         track_id = request.people[0].track_id
         assert request.people[0].crop is not None
         assert request.people[0].crop.shape[0] > 0
+        assert not request.people[0].crop.flags.writeable
         assert request.people[0].crop_color == "BGR"
         assert request.people[0].bbox_format == "xyxy"
-        return {track_id: "employee-007"}
+        assert not hasattr(request, "frame")
+        return [
+            StaffObservation(
+                track_id=track_id,
+                decision="match",
+                staff_id="employee-007",
+                similarity=0.91,
+                runner_up_similarity=0.42,
+            )
+        ]
 
-    def detect_table_occupancy(request):
-        occupancy_requests.append(request)
-        if not request.people:
-            return {}
-        return {"table-1": [request.people[0].track_id], "unknown": [999]}
-
-    engine = make_engine(
-        tmp_path,
-        FakeDetector(),
-        identify_staff=identify_staff,
-        detect_table_occupancy=detect_table_occupancy,
-    )
+    engine = make_engine(tmp_path, FakeDetector(), identify_staff=identify_staff)
     try:
-        process(engine, 1.0)
+        process(engine, 1.0)  # tentative: min_hits=2 not reached yet
+        assert identification_requests == []
         scene = process(engine, 1.2)
 
         staff = [person for person in scene.get_persons() if isinstance(person, VStaff)]
         assert len(staff) == 1
         assert staff[0].get_staff_id() == "employee-007"
+        assert staff[0].get_identity_state() == "staff"
+        assert staff[0].get_identity_updated_at() == 1.2
+        assert staff[0].get_confidence() == 0.95
+        assert scene.get_tables() == []
 
-        tables = {table.get_id(): table for table in scene.get_tables()}
-        assert set(tables) == {"table-1", "table-2"}
-        assert tables["table-1"].is_occupied()
-        assert not tables["table-2"].is_occupied()
-        assert tables["table-1"].get_occupants() == (staff[0].get_track_id(),)
-        assert len(occupancy_requests[-1].tables) == 2
+        # The known-staff refresh is not due 0.2 seconds later, so no new
+        # crop/request is produced for the retained identity.
+        scene = process(engine, 1.4)
+        assert len(identification_requests) == 1
+        assert isinstance(scene.get_persons()[0], VStaff)
 
         id_request = identification_requests[-1]
         person = id_request.people[0]
         assert id_request.zone_id == "zone-a"
         assert id_request.timestamp == 1.2
-        assert id_request.frame_color == "BGR"
-        assert id_request.frame.shape == (100, 100, 3)
-        assert not id_request.frame.flags.writeable
         assert person.track_id == staff[0].get_track_id()
         assert len(person.bbox) == 4
         assert person.crop.dtype == np.uint8
@@ -132,7 +142,23 @@ def test_staff_crop_and_occupancy_handoffs_receive_required_data(tmp_path):
         engine.close()
 
 
-def test_staff_identity_is_retained_on_omitted_reid_update_and_cleared_on_none(tmp_path):
+def _fast_refresh_reid_config(**overrides):
+    config = {
+        "acquisition_interval_seconds": 0.25,
+        "unknown_interval_seconds": 1.0,
+        "known_refresh_interval_seconds": 1.0,
+        "nonstaff_interval_seconds": 15.0,
+        "confirm_matches": 1,
+        "switch_matches": 1,
+        "clear_no_matches": 1,
+        "nonstaff_no_matches": 1,
+        "failure_backoff_seconds": 2.0,
+    }
+    config.update(overrides)
+    return config
+
+
+def test_staff_identity_is_retained_on_omitted_reid_update(tmp_path):
     calls = []
 
     def scripted(request):
@@ -140,37 +166,129 @@ def test_staff_identity_is_retained_on_omitted_reid_update_and_cleared_on_none(t
         track_id = request.people[0].track_id
         if len(calls) == 1:
             return {track_id: "employee-1"}
-        if len(calls) == 2:
-            return {track_id: None}
-        return {}
+        return {}  # omitted == indeterminate/no update
 
-    engine = make_engine(tmp_path, FakeDetector(), identify_staff=scripted)
+    engine = make_engine(
+        tmp_path,
+        FakeDetector(),
+        config_overrides={"reid": _fast_refresh_reid_config()},
+        identify_staff=scripted,
+    )
     try:
         process(engine, 1.0)
         first = process(engine, 1.2)
         assert isinstance(first.get_persons()[0], VStaff)
 
-        second = process(engine, 1.4)  # no re-id call at this timestamp
-        assert isinstance(second.get_persons()[0], VStaff)
-
-        third = process(engine, 2.3)  # re-id interval has elapsed
-        third_person = third.get_persons()[0]
-        assert not isinstance(third_person, VStaff)
+        refreshed = process(engine, 2.3)
+        person = refreshed.get_persons()[0]
+        assert isinstance(person, VStaff)
+        assert person.get_staff_id() == "employee-1"
         assert len(calls) == 2
-        # The callback receives the previously cached permanent identity.
         assert calls[-1].people[0].previous_staff_id == "employee-1"
     finally:
         engine.close()
 
 
-def test_tables_are_always_emitted_and_bad_occupants_are_not_emitted(tmp_path):
+def test_staff_identity_is_cleared_only_after_explicit_no_match(tmp_path):
+    calls = []
+
+    def scripted(request):
+        calls.append(request)
+        track_id = request.people[0].track_id
+        if len(calls) == 1:
+            return {track_id: "employee-1"}
+        return {track_id: None}
+
+    engine = make_engine(
+        tmp_path,
+        FakeDetector(),
+        config_overrides={"reid": _fast_refresh_reid_config()},
+        identify_staff=scripted,
+    )
+    try:
+        process(engine, 1.0)
+        assert isinstance(process(engine, 1.2).get_persons()[0], VStaff)
+
+        cleared = process(engine, 2.3).get_persons()[0]
+        assert isinstance(cleared, VPerson)
+        assert not isinstance(cleared, VStaff)
+        assert cleared.get_identity_state() == "non_staff"
+        assert calls[-1].people[0].previous_staff_id == "employee-1"
+    finally:
+        engine.close()
+
+
+def test_staff_acquisition_requires_repeated_matches_by_default(tmp_path):
+    def always_match(request):
+        return {
+            request.people[0].track_id: "employee-2",
+        }
+
+    engine = make_engine(
+        tmp_path,
+        FakeDetector(),
+        config_overrides={
+            "reid": _fast_refresh_reid_config(
+                confirm_matches=2,
+                confirm_window_seconds=2.0,
+            )
+        },
+        identify_staff=always_match,
+    )
+    try:
+        process(engine, 1.0)
+        first = process(engine, 1.2).get_persons()[0]
+        assert isinstance(first, VPerson)
+        assert first.get_identity_state() == "unknown"
+
+        second = process(engine, 1.5).get_persons()[0]
+        assert isinstance(second, VStaff)
+        assert second.get_staff_id() == "employee-2"
+    finally:
+        engine.close()
+
+
+def test_reid_failure_is_fail_soft_and_scene_is_still_emitted(tmp_path):
+    calls = []
+
+    def flaky(request):
+        calls.append(request)
+        if len(calls) == 1:
+            raise RuntimeError("synthetic OSNet failure")
+        return {request.people[0].track_id: "employee-3"}
+
+    engine = make_engine(
+        tmp_path,
+        FakeDetector(),
+        config_overrides={"reid": _fast_refresh_reid_config()},
+        identify_staff=flaky,
+    )
+    try:
+        process(engine, 1.0)
+        failed = process(engine, 1.2).get_persons()[0]
+        assert isinstance(failed, VPerson)
+        assert failed.get_identity_state() == "unknown"
+
+        # Failure backoff is two seconds; keep the short-term track alive
+        # with an intervening non-due frame, then retry successfully.
+        process(engine, 2.0)
+        recovered = process(engine, 3.3).get_persons()[0]
+        assert isinstance(recovered, VStaff)
+        assert recovered.get_staff_id() == "employee-3"
+        assert len(calls) == 2
+    finally:
+        engine.close()
+
+
+def test_engine_emits_person_only_scenes_without_table_objects(tmp_path):
     engine = make_engine(tmp_path, FakeDetector())
     try:
-        scene = process(engine, 1.0)
-        tables = scene.get_tables()
-        assert len(tables) == 2
-        assert all(isinstance(table, VTable) for table in tables)
-        assert all(not table.is_occupied() for table in tables)
+        process(engine, 1.0)
+        scene = process(engine, 1.2)
+        assert scene.get_tables() == []
+        assert len(scene.get_persons()) == 1
+        assert isinstance(scene.get_persons()[0], VPerson)
+        assert scene.get_persons()[0].get_identity_state() == "unknown"
     finally:
         engine.close()
 
