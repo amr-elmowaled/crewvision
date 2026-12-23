@@ -245,7 +245,7 @@ class StaffPage(QWidget):
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self._staff_table.setColumnWidth(4, 102)
+        self._staff_table.setColumnWidth(4, 148)
         hdr.sectionClicked.connect(self._on_header_clicked)
         self._staff_table.itemSelectionChanged.connect(self._on_table_selection_changed)
         self._staff_table.setStyleSheet(
@@ -553,8 +553,14 @@ class StaffPage(QWidget):
             status_wrap.setStyleSheet("background: transparent;")
             sw_layout = QHBoxLayout(status_wrap)
             sw_layout.setContentsMargins(4, 4, 4, 4)
-            pill = QLabel("● On floor" if member.on_floor else "● Off floor")
-            if member.on_floor:
+            status_text = member.status_label or ("On floor" if member.on_floor else "Off floor")
+            pill = QLabel(f"● {status_text}")
+            if status_text.startswith("At "):
+                pill.setStyleSheet(
+                    "background-color: #DBEAFE; color: #1D4ED8; border-radius: 10px; "
+                    "padding: 3px 10px; font-size: 11px; font-weight: 700;"
+                )
+            elif member.on_floor:
                 pill.setStyleSheet(
                     "background-color: #DCFCE7; color: #15803D; border-radius: 10px; "
                     "padding: 3px 10px; font-size: 11px; font-weight: 600;"
@@ -601,14 +607,19 @@ class StaffPage(QWidget):
             "border-radius: 6px; padding: 2px 9px; font-size: 11px; font-weight: 600; border: none;"
         )
 
-        if member.on_floor:
-            self._profile_status_badge.setText("● On floor")
+        status_text = member.status_label or ("On floor" if member.on_floor else "Off floor")
+        self._profile_status_badge.setText(f"● {status_text}")
+        if status_text.startswith("At "):
+            self._profile_status_badge.setStyleSheet(
+                "background-color: #DBEAFE; color: #1D4ED8; "
+                "border-radius: 6px; padding: 2px 9px; font-size: 11px; font-weight: 700; border: none;"
+            )
+        elif member.on_floor:
             self._profile_status_badge.setStyleSheet(
                 "background-color: #DCFCE7; color: #15803D; "
                 "border-radius: 6px; padding: 2px 9px; font-size: 11px; font-weight: 600; border: none;"
             )
         else:
-            self._profile_status_badge.setText("● Off floor")
             self._profile_status_badge.setStyleSheet(
                 f"background-color: {Colors.BG_CANVAS}; color: {Colors.TEXT_MUTED}; "
                 "border-radius: 6px; padding: 2px 9px; font-size: 11px; font-weight: 600; border: none;"

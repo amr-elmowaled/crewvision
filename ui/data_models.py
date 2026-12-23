@@ -221,6 +221,7 @@ class StaffMemberDetail:
     tables_visited: int
     avatar_color: str
     timeline_segments: list[ZonePresenceSegment] = field(default_factory=list)
+    status_label: str | None = None
 
 
 @dataclass

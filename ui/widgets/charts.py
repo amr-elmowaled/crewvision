@@ -227,16 +227,31 @@ class SmoothAreaChartWidget(QWidget):
         painter.setPen(QPen(QColor(Colors.TEAL), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         painter.drawPath(line_path)
 
-        # X-axis labels & data point circles
+        # X-axis labels (collision-free adaptive spacing) & data point circles
         painter.setFont(tick_font)
+        fm = QFontMetrics(tick_font)
+        max_lbl_w = max((fm.horizontalAdvance(pt.label) for pt in self._points), default=42)
+        min_gap_px = max(62.0, float(max_lbl_w) + 16.0)
+        max_labels = max(2, int(plot.width() // min_gap_px))
+        eff_stride = max(self._label_stride, int(math.ceil(n / max_labels)))
+
+        last_label_x = -1e9
+        label_w = max(56.0, float(max_lbl_w) + 8.0)
         for idx, (pt, pos) in enumerate(zip(self._points, nodes)):
-            if idx % self._label_stride == 0 or idx == n - 1:
-                painter.setPen(QColor(Colors.TEXT_MUTED))
-                painter.drawText(
-                    QRectF(pos.x() - 28.0, plot.bottom() + 6.0, 56.0, 18.0),
-                    Qt.AlignmentFlag.AlignCenter,
-                    pt.label,
-                )
+            want_label = (idx % eff_stride == 0) or (idx == n - 1)
+            if want_label and (pos.x() - last_label_x) >= min_gap_px:
+                # If near the end, avoid overlapping with the final label
+                if idx != n - 1 and (nodes[-1].x() - pos.x()) < min_gap_px * 0.85:
+                    want_label = False
+                if want_label:
+                    lx = max(plot.left() - 6.0, min(plot.right() + 6.0 - label_w, pos.x() - label_w / 2.0))
+                    painter.setPen(QColor(Colors.TEXT_MUTED))
+                    painter.drawText(
+                        QRectF(lx, plot.bottom() + 6.0, label_w, 18.0),
+                        Qt.AlignmentFlag.AlignCenter,
+                        pt.label,
+                    )
+                    last_label_x = pos.x()
 
             is_hovered = idx == self._hover_index
             radius = 5.0 if is_hovered else 3.5

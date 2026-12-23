@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from collections import deque
+from pathlib import Path
+
+from PyQt6.QtCore import QTimer
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QHBoxLayout, QMainWindow, QStackedWidget, QWidget
 
+from analytics.pipeline import AnalyticsPipeline
 from ui.pages.analytics_page import AnalyticsPage
 from ui.pages.overview_page import OverviewPage
 from ui.pages.placeholder_page import PlaceholderPage
@@ -14,6 +19,8 @@ from ui.pages.tables_page import TablesPage
 from ui.theme import APP_STYLESHEET
 from ui.widgets.floor_map_2d import FloorMap2DWidget
 from ui.widgets.sidebar import SidebarWidget
+
+_DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "vision" / "config.json"
 
 
 class CrewVisionMainWindow(QMainWindow):
@@ -42,7 +49,31 @@ class CrewVisionMainWindow(QMainWindow):
         root.addWidget(self.stack, stretch=1)
 
         self._pages: dict[str, QWidget] = {}
+        # Two isolated analytics pipelines so Simulator data and Live Stream data NEVER mix
+        self._pipelines: dict[str, AnalyticsPipeline] = {
+            "cv_engine": (
+                AnalyticsPipeline.from_config_file(_DEFAULT_CONFIG_PATH)
+                if _DEFAULT_CONFIG_PATH.exists()
+                else AnalyticsPipeline()
+            ),
+            "simple_generator": (
+                AnalyticsPipeline.from_config_file(_DEFAULT_CONFIG_PATH)
+                if _DEFAULT_CONFIG_PATH.exists()
+                else AnalyticsPipeline()
+            ),
+        }
+        self._active_source: str = "cv_engine"
+        self.analytics_pipeline: AnalyticsPipeline = self._pipelines[self._active_source]
+        # In-memory Silver event queue ready for PostgreSQL Silver DB Writer (APP-04)
+        self.silver_event_queue: deque[dict] = deque(maxlen=2000)
+        self._source_has_scenes: dict[str, bool] = {"cv_engine": False, "simple_generator": False}
+
         self._init_default_pages()
+
+        self._ui_refresh_timer = QTimer(self)
+        self._ui_refresh_timer.setInterval(1000)  # 1 Hz live UI refresh (keeps PyQt6 smooth)
+        self._ui_refresh_timer.timeout.connect(self._refresh_live_pages)
+        self._ui_refresh_timer.start()
 
         self.sidebar.page_selected.connect(self.navigate_to)
         self.navigate_to("overview")
@@ -123,6 +154,22 @@ class CrewVisionMainWindow(QMainWindow):
 
         settings_page = SettingsPage()
         settings_page.mapped_entities_ready.connect(zone_coverage_map.update_mapped_entities)
+        settings_page.mapped_entities_ready.connect(overview_page.update_2d_floor_entities)
+        settings_page.generator_scene_ready.connect(lambda s: self._on_scene_from_source("simple_generator", s))
+        settings_page.cv_scene_ready.connect(lambda s: self._on_scene_from_source("cv_engine", s))
+        settings_page.stream_source_changed.connect(self._on_pipeline_source_changed)
+        settings_page.config_updated.connect(self._on_settings_config_updated)
+
+        self._overview_page = overview_page
+        self._tables_page = tables_page
+        self._staff_page = staff_page
+        self._analytics_page = analytics_page
+        self._settings_page = settings_page
+
+        # Sync initial pipeline mode from SettingsPage radio selection & seed 2D maps
+        self._active_source = settings_page.source_mode()
+        self.analytics_pipeline = self._pipelines[self._active_source]
+        settings_page._update_summary_and_preview_map()
 
         defaults = {
             "overview": overview_page,
@@ -174,3 +221,63 @@ class CrewVisionMainWindow(QMainWindow):
             return
         self.stack.setCurrentWidget(self._pages[key])
         self.sidebar.set_current_page(key)
+
+    def _on_settings_config_updated(self) -> None:
+        """Sync both pipelines when floor calibration or tables change in SettingsPage."""
+        if _DEFAULT_CONFIG_PATH.exists():
+            for pipeline in self._pipelines.values():
+                pipeline.reload_config_file(_DEFAULT_CONFIG_PATH)
+
+    def _on_pipeline_source_changed(self, mode: str) -> None:
+        """Switch active analytics pipeline when the Settings radio button toggles Simulator <-> Live Stream."""
+        if mode not in self._pipelines:
+            return
+        self._active_source = mode
+        self.analytics_pipeline = self._pipelines[mode]
+        self._refresh_live_pages(force=True)
+
+    def _on_live_scene(self, scene) -> None:
+        """Convenience hook routing a Scene into whichever pipeline is currently active."""
+        self._on_scene_from_source(self._active_source, scene)
+
+    def _on_scene_from_source(self, source: str, scene) -> None:
+        """Process incoming Scene only if it belongs to the currently selected pipeline source."""
+        if source != self._active_source or source not in self._pipelines:
+            return
+        result = self._pipelines[source].process_scene(scene)
+        self._source_has_scenes[source] = True
+        # NEVER persist Simulator test data to the database — only real Live Stream ("cv_engine") events!
+        if source == "cv_engine":
+            for ev in result.events:
+                # Ready for PostgreSQL Silver DB Writer (APP-04) to drain asynchronously
+                self.silver_event_queue.append(ev.to_dict())
+
+    def _refresh_live_pages(self, force: bool = False) -> None:
+        """Push live KPI snapshots from the active pipeline (Simulator or Live Stream) to all 4 pages."""
+        if not force and not self._source_has_scenes.get(self._active_source, False):
+            return
+        pipe = self.analytics_pipeline
+        branch_lbl = (
+            "Main Hall — Simulator" if self._active_source == "simple_generator" else "Main Hall — Live Stream"
+        )
+        self._overview_page.apply_snapshot(
+            pipe.build_overview_snapshot(
+                branch_name=branch_lbl,
+                selected_table_id=self._overview_page.selected_table_id(),
+            )
+        )
+        self._tables_page.apply_snapshot(
+            pipe.build_tables_snapshot(
+                branch_name=branch_lbl,
+                selected_table_id=self._tables_page.selected_table_id(),
+            )
+        )
+        self._staff_page.apply_snapshot(
+            pipe.build_staff_snapshot(
+                branch_name=branch_lbl,
+                selected_staff_id=getattr(self._staff_page, "_selected_staff_id", None),
+            )
+        )
+        self._analytics_page.apply_snapshot(
+            pipe.build_analytics_snapshot(branch_name=branch_lbl)
+        )

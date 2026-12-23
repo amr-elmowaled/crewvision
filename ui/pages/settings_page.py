@@ -13,6 +13,7 @@ import cv2
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QCursor, QFont, QImage, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (
+    QButtonGroup,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
@@ -23,6 +24,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
@@ -845,7 +847,9 @@ class SettingsPage(QWidget):
 
     stream_source_changed = pyqtSignal(str)  # "cv_engine" | "simple_generator"
     generator_scene_ready = pyqtSignal(object)
-    mapped_entities_ready = pyqtSignal(list, list, float, float)  # tables, staff, w_m, h_m
+    cv_scene_ready = pyqtSignal(object)
+    mapped_entities_ready = pyqtSignal(list, list, float, float, list)  # tables, staff, w_m, h_m, customers
+    config_updated = pyqtSignal()
 
     def __init__(self, config_path: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -882,7 +886,10 @@ class SettingsPage(QWidget):
         self._root.addStretch(1)
 
         self._load_config()
-        self._apply_source_mode("cv_engine", open_generator=False)
+        initial_mode = str(self._config_data.get("stream_source", "cv_engine"))
+        if initial_mode not in ("cv_engine", "simple_generator"):
+            initial_mode = "cv_engine"
+        self._apply_source_mode(initial_mode, open_generator=False, persist=False)
 
     def _build_header(self) -> None:
         header = QHBoxLayout()
@@ -919,6 +926,48 @@ class SettingsPage(QWidget):
         sec_sub.setStyleSheet(f"color: {Colors.TEXT_MUTED}; font-size: 12px; border: none;")
         layout.addWidget(sec_title)
         layout.addWidget(sec_sub)
+
+        # Explicit Pipeline Source Radio Selector
+        radio_bar = QFrame()
+        radio_bar.setStyleSheet(
+            f"QFrame {{ background-color: {Colors.BG_SUBTLE}; border: 1px solid {Colors.BORDER}; border-radius: 10px; }}"
+        )
+        rb_layout = QHBoxLayout(radio_bar)
+        rb_layout.setContentsMargins(14, 10, 14, 10)
+        rb_layout.setSpacing(18)
+
+        rb_title = QLabel("Active Pipeline Mode:")
+        rb_title.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; font-size: 13px; font-weight: 700; border: none;")
+        rb_layout.addWidget(rb_title)
+
+        radio_style = (
+            f"QRadioButton {{ color: {Colors.TEXT_PRIMARY}; font-size: 13px; font-weight: 600; spacing: 8px; border: none; }}"
+            f"QRadioButton::indicator {{ width: 16px; height: 16px; border-radius: 8px; border: 2px solid {Colors.BORDER_STRONG}; background: {Colors.BG_SURFACE}; }}"
+            f"QRadioButton::indicator:checked {{ border: 5px solid {Colors.TEAL}; background: {Colors.BG_SURFACE}; }}"
+        )
+        self._radio_cv = QRadioButton("Live Stream (CV VisionEngine)")
+        self._radio_cv.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._radio_cv.setStyleSheet(radio_style)
+
+        self._radio_sim = QRadioButton("Simulator (Simple Stream Generator)")
+        self._radio_sim.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._radio_sim.setStyleSheet(radio_style)
+
+        self._pipeline_radio_group = QButtonGroup(self)
+        self._pipeline_radio_group.addButton(self._radio_cv)
+        self._pipeline_radio_group.addButton(self._radio_sim)
+
+        self._radio_cv.toggled.connect(
+            lambda checked: self._apply_source_mode("cv_engine", open_generator=False) if checked else None
+        )
+        self._radio_sim.toggled.connect(
+            lambda checked: self._apply_source_mode("simple_generator", open_generator=False) if checked else None
+        )
+
+        rb_layout.addWidget(self._radio_cv)
+        rb_layout.addWidget(self._radio_sim)
+        rb_layout.addStretch(1)
+        layout.addWidget(radio_bar)
 
         tags_row = QHBoxLayout()
         tags_row.setSpacing(12)
@@ -1301,7 +1350,7 @@ class SettingsPage(QWidget):
         else:
             self._map_preview.update_mapped_entities([], [], w_m, h_m)
             self._map_preview.set_floor_dimensions(w_m, h_m, calibrated=False)
-        self.mapped_entities_ready.emit(mapped_tables, [], w_m, h_m)
+        self.mapped_entities_ready.emit(mapped_tables, [], w_m, h_m, [])
 
     def _refresh_real_preview_snapshot(self) -> None:
         """Grab a single snapshot frame if a local video file is selected in real-camera mode."""
@@ -1359,6 +1408,7 @@ class SettingsPage(QWidget):
         cam["tables"] = []
         self._write_config_file()
         self._populate_active_camera_fields()
+        self.config_updated.emit()
 
     def apply_edited_configuration(
         self,
@@ -1409,15 +1459,33 @@ class SettingsPage(QWidget):
             self._write_config_file()
 
         self._populate_active_camera_fields()
+        if save:
+            self.config_updated.emit()
 
     def _on_scene_received(self, scene: Scene) -> None:
-        """Receive 15 FPS Scene stream (simulation), update live previews, and project to 2D Map."""
+        """Receive 15 FPS Scene stream from Simulator (ignored when pipeline is in Live Stream mode)."""
+        if self._source_mode != "simple_generator":
+            return
+        self._handle_active_scene(scene, is_simulator=True)
+
+    def on_cv_scene_received(self, scene: Scene) -> None:
+        """Receive live Scene stream from CV VisionEngine (ignored when pipeline is in Simulator mode)."""
+        if self._source_mode != "cv_engine":
+            return
+        self._handle_active_scene(scene, is_simulator=False)
+
+    def _handle_active_scene(self, scene: Scene, is_simulator: bool) -> None:
+        """Project active pipeline Scene onto 2D Floor Map and forward to AnalyticsPipeline."""
         self._last_scene = scene
         self._preview_canvas.set_live_scene(scene)
         if self._active_edit_dialog is not None:
             self._active_edit_dialog.on_live_scene(scene)
 
-        self.generator_scene_ready.emit(scene)
+        if is_simulator:
+            self.generator_scene_ready.emit(scene)
+        else:
+            self.cv_scene_ready.emit(scene)
+
         if not self.floor_mapper.is_calibrated():
             return
 
@@ -1488,7 +1556,11 @@ class SettingsPage(QWidget):
             customers=mapped_customers,
         )
         self.mapped_entities_ready.emit(
-            mapped_tables, mapped_staff, self.floor_mapper.floor_width_m, self.floor_mapper.floor_height_m
+            mapped_tables,
+            mapped_staff,
+            self.floor_mapper.floor_width_m,
+            self.floor_mapper.floor_height_m,
+            mapped_customers,
         )
 
     def _on_cv_input_type_changed(self, text: str) -> None:
@@ -1505,17 +1577,26 @@ class SettingsPage(QWidget):
             self._video_path_edit.setText(path)
             self._refresh_real_preview_snapshot()
 
-    def _apply_source_mode(self, mode: str, open_generator: bool) -> None:
+    def _apply_source_mode(self, mode: str, open_generator: bool, persist: bool = True) -> None:
         self._source_mode = mode
         is_gen = mode == "simple_generator"
+
+        self._radio_cv.blockSignals(True)
+        self._radio_sim.blockSignals(True)
+        self._radio_cv.setChecked(not is_gen)
+        self._radio_sim.setChecked(is_gen)
+        self._radio_cv.blockSignals(False)
+        self._radio_sim.blockSignals(False)
+
         self._cv_tag.set_selected(not is_gen)
         self._gen_tag.set_selected(is_gen)
         self._cv_panel.setVisible(not is_gen)
         self._gen_panel.setVisible(is_gen)
         self._preview_canvas.set_source_mode(mode)
+        self._preview_canvas.set_live_scene(None)
 
         if is_gen:
-            self._active_pill.set_state("● Source: Simple Generator (15 FPS)", True)
+            self._active_pill.set_state("● Pipeline: Simulator (15 FPS)", True)
             if not self.floor_mapper.is_calibrated():
                 pts = self._preview_canvas.auto_fill_generator_corners()
                 self.apply_edited_configuration(
@@ -1524,8 +1605,15 @@ class SettingsPage(QWidget):
             if open_generator:
                 self.open_generator_window()
         else:
-            self._active_pill.set_state("● Source: CV Team Engine", True)
+            self._active_pill.set_state("● Pipeline: Live Stream (CV Engine)", True)
             self._refresh_real_preview_snapshot()
+
+        # Clear stale entities from the other pipeline on all 2D maps immediately
+        self._update_summary_and_preview_map()
+
+        if persist:
+            self._config_data["stream_source"] = mode
+            self._write_config_file()
 
         self.stream_source_changed.emit(mode)
 
@@ -1601,4 +1689,5 @@ class SettingsPage(QWidget):
         self._sync_fields_into_active_camera()
         self._refresh_camera_combo(select_idx=self._active_cam_idx)
         self._write_config_file()
+        self.config_updated.emit()
         QMessageBox.information(self, "Settings Saved", f"Configuration saved to:\n{self._config_path}")

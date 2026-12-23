@@ -1,4 +1,4 @@
-"""Tables page: occupancy grid, floor map toggle, and observed service activity."""
+"""Tables page: occupancy grid, filters, and observed service activity."""
 
 from __future__ import annotations
 
@@ -31,7 +31,6 @@ from ui.widgets.cards import (
     relayout_kpi_grid,
 )
 from ui.widgets.charts import SmoothAreaChartWidget
-from ui.widgets.floor_map import LiveFloorMapWidget
 
 PAGE_SIZE = 12
 
@@ -203,21 +202,6 @@ class TablesPage(QWidget):
             toolbar.addWidget(btn)
 
         toolbar.addStretch(1)
-
-        self._view_group = QButtonGroup(self)
-        self._view_group.setExclusive(True)
-        self._grid_view_btn = PillToggleButton("  Grid", variant="segment")
-        self._grid_view_btn.setIcon(make_vector_icon("overview", "#FFFFFF", size=14))
-        self._grid_view_btn.setChecked(True)
-        self._floor_view_btn = PillToggleButton("  Floor Map", variant="segment")
-        self._floor_view_btn.setIcon(make_vector_icon("tables", Colors.TEXT_SECONDARY, size=14))
-        self._view_group.addButton(self._grid_view_btn)
-        self._view_group.addButton(self._floor_view_btn)
-        self._grid_view_btn.clicked.connect(lambda: self._on_view_changed("grid"))
-        self._floor_view_btn.clicked.connect(lambda: self._on_view_changed("floor"))
-        toolbar.addWidget(self._grid_view_btn)
-        toolbar.addWidget(self._floor_view_btn)
-
         self._root.addLayout(toolbar)
 
     def _build_content_grid(self) -> None:
@@ -225,24 +209,17 @@ class TablesPage(QWidget):
         self._content_grid.setHorizontalSpacing(14)
         self._content_grid.setVerticalSpacing(14)
 
-        # Left 2/3: Grid / Floor Map stacked views
+        # Left 2/3: Occupancy Grid view
         self._left_card = CardFrame()
         left_layout = QVBoxLayout(self._left_card)
         left_layout.setContentsMargins(16, 14, 16, 14)
         left_layout.setSpacing(10)
 
-        self._view_stack = QStackedWidget()
-
-        grid_page = QWidget()
-        grid_page_layout = QVBoxLayout(grid_page)
-        grid_page_layout.setContentsMargins(0, 0, 0, 0)
-        grid_page_layout.setSpacing(10)
-
         self._tiles_grid = QGridLayout()
         self._tiles_grid.setHorizontalSpacing(12)
         self._tiles_grid.setVerticalSpacing(12)
-        grid_page_layout.addLayout(self._tiles_grid)
-        grid_page_layout.addStretch(1)
+        left_layout.addLayout(self._tiles_grid)
+        left_layout.addStretch(1)
 
         pagination_row = QHBoxLayout()
         self._showing_lbl = QLabel("Showing 12 of 18 tables")
@@ -268,18 +245,7 @@ class TablesPage(QWidget):
         self._next_btn.clicked.connect(lambda: self._change_page(1))
         pagination_row.addWidget(self._next_btn)
 
-        grid_page_layout.addLayout(pagination_row)
-        self._view_stack.addWidget(grid_page)
-
-        floor_page = QWidget()
-        floor_page_layout = QVBoxLayout(floor_page)
-        floor_page_layout.setContentsMargins(0, 0, 0, 0)
-        self._floor_map = LiveFloorMapWidget()
-        self._floor_map.table_selected.connect(self._on_table_selected)
-        floor_page_layout.addWidget(self._floor_map)
-        self._view_stack.addWidget(floor_page)
-
-        left_layout.addWidget(self._view_stack, stretch=1)
+        left_layout.addLayout(pagination_row)
 
         # Right 1/3: Selected table detail + activity timeline
         self._detail_card = CardFrame()
@@ -426,9 +392,6 @@ class TablesPage(QWidget):
         self._current_page = 0
         self._rebuild_tile_grid()
 
-    def _on_view_changed(self, mode: str) -> None:
-        self._view_stack.setCurrentIndex(0 if mode == "grid" else 1)
-
     def _change_page(self, delta: int) -> None:
         self._current_page = max(0, self._current_page + delta)
         self._rebuild_tile_grid()
@@ -442,7 +405,6 @@ class TablesPage(QWidget):
 
     def _on_table_selected(self, table_id: int) -> None:
         self._selected_table_id = table_id
-        self._floor_map.set_selected_table(table_id)
         self._refresh_selected_table_panel()
         self._highlight_selected_tile()
         self.table_selected.emit(table_id)
@@ -550,7 +512,6 @@ class TablesPage(QWidget):
             }
             self._filter_buttons[key].setText(f"{label} {counts[key]}")
 
-        self._floor_map.set_scene_state(snapshot.tables, [], self._selected_table_id)
         self._rebuild_tile_grid()
         self._refresh_selected_table_panel()
 
@@ -592,8 +553,10 @@ class TablesPage(QWidget):
             since_text = f"Occupied since {table.occupied_since_label}" if table.occupied_since_label else "Occupied"
             self._since_row_lbl.setText(since_text)
             self._duration_row_lbl.setText(f"Duration {table.occupied_minutes} min")
-            visit_min = table.last_service_minutes_ago or 0
-            self._service_row_lbl.setText(f"Last service visit {visit_min} min ago")
+            if table.last_service_minutes_ago is None:
+                self._service_row_lbl.setText("Last service visit —")
+            else:
+                self._service_row_lbl.setText(f"Last service visit {table.last_service_minutes_ago} min ago")
             self._staff_row_lbl.setText(f"Last visiting staff {table.last_staff_name or '—'}")
 
         self._rebuild_activity_timeline(table.table_id)

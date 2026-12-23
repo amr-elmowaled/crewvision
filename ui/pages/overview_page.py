@@ -28,7 +28,7 @@ from ui.widgets.cards import (
     relayout_kpi_grid,
 )
 from ui.widgets.charts import SmoothAreaChartWidget
-from ui.widgets.floor_map import LiveFloorMapWidget
+from ui.widgets.floor_map_2d import FloorMap2DWidget, MappedCustomer2D, MappedStaff2D, MappedTable2D
 
 
 class _LegendChip(QWidget):
@@ -257,7 +257,8 @@ class OverviewPage(QWidget):
         map_title.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; font-size: 15px; font-weight: 700; border: none;")
         map_layout.addWidget(map_title)
 
-        self._floor_map = LiveFloorMapWidget()
+        self._floor_map = FloorMap2DWidget(show_table_icons=True)
+        self._floor_map.setMinimumHeight(450)
         self._floor_map.table_selected.connect(self._on_table_selected)
         map_layout.addWidget(self._floor_map, stretch=1)
 
@@ -409,9 +410,11 @@ class OverviewPage(QWidget):
                 self._content_grid.addWidget(self._activity_card, 2, 0)
                 self._content_grid.addWidget(self._cam_card, 3, 0)
             else:
-                self._content_grid.setColumnStretch(0, 1)
-                self._content_grid.setColumnStretch(1, 1)
-                self._content_grid.setColumnStretch(2, 1)
+                self._content_grid.setColumnStretch(0, 4)
+                self._content_grid.setColumnStretch(1, 4)
+                self._content_grid.setColumnStretch(2, 3)
+                self._content_grid.setRowStretch(0, 3)
+                self._content_grid.setRowStretch(1, 1)
                 self._content_grid.addWidget(self._map_card, 0, 0, 1, 2)
                 self._content_grid.addWidget(self._right_col_widget, 0, 2, 1, 1)
                 self._content_grid.addWidget(self._activity_card, 1, 0, 1, 2)
@@ -464,6 +467,17 @@ class OverviewPage(QWidget):
         self._refresh_selected_table_panel()
         self.table_selected.emit(table_id)
 
+    def update_2d_floor_entities(
+        self,
+        tables: list[MappedTable2D],
+        staff: list[MappedStaff2D],
+        width_m: float,
+        height_m: float,
+        customers: list[MappedCustomer2D] | None = None,
+    ) -> None:
+        """Update the calibrated 2D floor map (identical to SettingsPage, with dining table icons)."""
+        self._floor_map.update_mapped_entities(tables, staff, width_m, height_m, customers=customers)
+
     def apply_snapshot(self, snapshot: OverviewSnapshot) -> None:
         """Bind a new ``OverviewSnapshot`` to all Overview widgets."""
         self._snapshot = snapshot
@@ -477,11 +491,8 @@ class OverviewPage(QWidget):
         self._kpi_staff.set_value(str(snapshot.staff_on_floor))
         self._kpi_awaiting.set_value(str(snapshot.awaiting_service_count))
 
-        self._floor_map.set_scene_state(
-            snapshot.tables,
-            snapshot.staff_markers,
-            self._selected_table_id,
-        )
+        self._floor_map.set_table_statuses({t.table_id: t.status.value for t in snapshot.tables})
+        self._floor_map.set_selected_table(self._selected_table_id)
         self._staff_legend.set_text(f"Staff ({snapshot.staff_on_floor})")
         self._tables_summary_lbl.setText(
             f"Tables: {snapshot.total_tables} | Occupied: {snapshot.occupied_tables}"
@@ -546,8 +557,10 @@ class OverviewPage(QWidget):
         else:
             self._guests_row_lbl.setText(f"{table.guests} guests")
             self._duration_row_lbl.setText(f"Occupied for {table.occupied_minutes} min")
-            visit_min = table.last_service_minutes_ago or 0
-            self._service_row_lbl.setText(f"Last service visit {visit_min} min ago")
+            if table.last_service_minutes_ago is None:
+                self._service_row_lbl.setText("Last service visit —")
+            else:
+                self._service_row_lbl.setText(f"Last service visit {table.last_service_minutes_ago} min ago")
 
     def selected_table_id(self) -> int:
         """Return the currently highlighted table ID."""
