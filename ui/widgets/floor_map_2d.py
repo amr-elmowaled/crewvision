@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QFont, QPainter, QPen
+from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import QSizePolicy, QWidget
 
 from ui.theme import Colors
@@ -17,6 +17,7 @@ class MappedTable2D:
     norm_x: float
     norm_y: float
     occupants_count: int
+    norm_polygon: tuple[tuple[float, float], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -114,20 +115,33 @@ class FloorMap2DWidget(QWidget):
             painter.end()
             return
 
-        # Tables
+        # Tables (render true projected floor footprint polygon when available, else fixed rectangle)
         tbl_w = max(36.0, min(64.0, fw * 0.16))
         tbl_h = max(24.0, min(42.0, fh * 0.15))
         for tbl in self._tables:
-            cx = floor_rect.left() + tbl.norm_x * fw
-            cy = floor_rect.top() + tbl.norm_y * fh
-            trect = QRectF(cx - tbl_w / 2.0, cy - tbl_h / 2.0, tbl_w, tbl_h)
             fill = QColor("#2BB89A") if tbl.occupants_count > 0 else QColor("#E2E8F0")
             painter.setPen(QPen(QColor("#0F766E") if tbl.occupants_count > 0 else QColor("#94A3B8"), 1.6))
             painter.setBrush(fill)
-            painter.drawRoundedRect(trect, 6.0, 6.0)
+
+            if tbl.norm_polygon and len(tbl.norm_polygon) >= 3:
+                poly_pts = [
+                    QPointF(floor_rect.left() + nx * fw, floor_rect.top() + ny * fh)
+                    for nx, ny in tbl.norm_polygon
+                ]
+                poly = QPolygonF(poly_pts)
+                painter.drawPolygon(poly)
+                cx = sum(p.x() for p in poly_pts) / len(poly_pts)
+                cy = sum(p.y() for p in poly_pts) / len(poly_pts)
+                label_rect = QRectF(cx - 32.0, cy - 11.0, 64.0, 22.0)
+            else:
+                cx = floor_rect.left() + tbl.norm_x * fw
+                cy = floor_rect.top() + tbl.norm_y * fh
+                label_rect = QRectF(cx - tbl_w / 2.0, cy - tbl_h / 2.0, tbl_w, tbl_h)
+                painter.drawRoundedRect(label_rect, 6.0, 6.0)
+
             painter.setPen(QColor("#FFFFFF") if tbl.occupants_count > 0 else QColor("#334155"))
             painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-            painter.drawText(trect, Qt.AlignmentFlag.AlignCenter, f"T{tbl.table_id:02d} ({tbl.occupants_count})")
+            painter.drawText(label_rect, Qt.AlignmentFlag.AlignCenter, f"T{tbl.table_id:02d} ({tbl.occupants_count})")
 
         # Customers (dots)
         for cust in self._customers:

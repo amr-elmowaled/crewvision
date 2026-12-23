@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import socket
 from pathlib import Path
 from urllib.parse import urlparse
@@ -45,6 +46,48 @@ def _table_centroid(pts: list[list[float]]) -> tuple[float, float]:
     xs = [float(p[0]) for p in pts]
     ys = [float(p[1]) for p in pts]
     return sum(xs) / len(xs), sum(ys) / len(ys)
+
+
+def _safe_table_id(raw_id: object, fallback: int) -> int:
+    """Safely convert numeric or legacy string table IDs (e.g. '51-table-1') to an int."""
+    if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+        return raw_id
+    if isinstance(raw_id, str):
+        text = raw_id.strip()
+        if text.isdigit():
+            return int(text)
+        m = re.search(r"(\d+)$", text)
+        if m:
+            return int(m.group(1))
+    return fallback
+
+
+def _is_ui_configured_table(table: object) -> bool:
+    """Accept only tables configured via the UI 4-point polygon selector."""
+    if not isinstance(table, dict):
+        return False
+    pts = table.get("camera_points")
+    return isinstance(pts, list) and len(pts) == 4
+
+
+def _project_table_corners(
+    floor_mapper: FloorMapper,
+    camera_points: list[list[float]],
+) -> tuple[list[list[float]], list[list[float]], list[float], list[float]]:
+    """Project all 4 floor-base table corners into meters & [0..1] first, then compute metric centroid."""
+    raw_m: list[tuple[float, float]] = []
+    poly_m: list[list[float]] = []
+    poly_norm: list[list[float]] = []
+    for pt in camera_points:
+        xm, ym = floor_mapper.project_to_meters((float(pt[0]), float(pt[1])))
+        nx, ny = floor_mapper.project_to_normalized(xm, ym, clamp=True)
+        raw_m.append((xm, ym))
+        poly_m.append([round(xm, 2), round(ym, 2)])
+        poly_norm.append([round(nx, 4), round(ny, 4)])
+    cx_m = sum(p[0] for p in raw_m) / len(raw_m)
+    cy_m = sum(p[1] for p in raw_m) / len(raw_m)
+    cnx, cny = floor_mapper.project_to_normalized(cx_m, cy_m, clamp=True)
+    return poly_m, poly_norm, [round(cx_m, 2), round(cy_m, 2)], [round(cnx, 4), round(cny, 4)]
 
 
 class _SourceTagCard(QFrame):
@@ -148,6 +191,7 @@ class _CameraStreamCanvas(QWidget):
 
         self._video_image: QImage | None = None
         self._live_scene: Scene | None = None
+        self._sim_generator: SimpleStreamGenerator | None = None
         self._stream_status_note = ""
 
         self._floor_points: list[tuple[float, float]] = []
@@ -197,6 +241,10 @@ class _CameraStreamCanvas(QWidget):
 
     def set_live_scene(self, scene: Scene | None) -> None:
         self._live_scene = scene
+        self.update()
+
+    def set_sim_generator(self, generator: SimpleStreamGenerator | None) -> None:
+        self._sim_generator = generator
         self.update()
 
     def set_stream_note(self, note: str) -> None:
@@ -383,7 +431,10 @@ class _CameraStreamCanvas(QWidget):
             if self._mode == "floor":
                 return f"Add 2D Mapping Points: click 4 floor corners (TL → TR → BR → BL) · {len(self._floor_points)}/4"
             if self._mode == "table":
-                return f"Add Table: click 4 corners around the table · {len(self._draft_table_points)}/4"
+                return (
+                    "Add Table: click 4 FLOOR-BASE corners (where table meets the floor, not tabletop) "
+                    f"· {len(self._draft_table_points)}/4"
+                )
             return f"Preview Mode · 2D Points: {len(self._floor_points)}/4 · Tables: {len(self._tables)}"
         if self._stream_status_note:
             return self._stream_status_note
@@ -425,13 +476,51 @@ class _CameraStreamCanvas(QWidget):
     def _paint_live_scene_overlay(self, painter: QPainter, rect: QRectF, scale: float) -> None:
         if self._live_scene is None:
             return
-        for tbl in self._live_scene.get_tables():
-            x, y = tbl.get_coordinates()
-            w, h = tbl.get_dimensions()
-            box = QRectF(rect.left() + x * scale, rect.top() + y * scale, w * scale, h * scale)
-            painter.setPen(QPen(QColor("#38BDF8"), 1.4, Qt.PenStyle.DashLine))
-            painter.setBrush(QColor(56, 189, 248, 25))
-            painter.drawRect(box)
+        if self._sim_generator is not None:
+            # Draw each simulated table's faint 2D bbox + bright Z=0 floor-base footprint so clicks align with floor plane
+            cam = self._sim_generator.camera
+            for stbl in self._sim_generator.tables:
+                _, (bx, by, bw, bh) = cam.project_box_3d(stbl)
+                box = QRectF(rect.left() + bx * scale, rect.top() + by * scale, bw * scale, bh * scale)
+                painter.setPen(QPen(QColor(56, 189, 248, 85), 1.0, Qt.PenStyle.DotLine))
+                painter.setBrush(QColor(56, 189, 248, 14))
+                painter.drawRect(box)
+
+                hx, hy = stbl.w_m / 2.0, stbl.d_m / 2.0
+                base_3d = [
+                    (stbl.x_m - hx, stbl.y_m + hy, 0.0),
+                    (stbl.x_m + hx, stbl.y_m + hy, 0.0),
+                    (stbl.x_m + hx, stbl.y_m - hy, 0.0),
+                    (stbl.x_m - hx, stbl.y_m - hy, 0.0),
+                ]
+                base_pts = [
+                    self._to_canvas(*cam.project_point(x, y, z), rect, scale)
+                    for x, y, z in base_3d
+                ]
+                painter.setPen(QPen(QColor("#38BDF8"), 2.0, Qt.PenStyle.DashLine))
+                painter.setBrush(QColor(56, 189, 248, 42))
+                painter.drawPolygon(QPolygonF(base_pts))
+                for bp in base_pts:
+                    painter.setPen(QPen(QColor("#FFFFFF"), 1.0))
+                    painter.setBrush(QColor("#38BDF8"))
+                    painter.drawEllipse(bp, 3.5, 3.5)
+                cx = sum(p.x() for p in base_pts) / 4.0
+                cy = sum(p.y() for p in base_pts) / 4.0
+                painter.setPen(QColor("#BAE6FD"))
+                painter.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+                painter.drawText(
+                    QRectF(cx - 46, cy - 9, 92, 18),
+                    Qt.AlignmentFlag.AlignCenter,
+                    f"{stbl.entity_id} Base (Z=0)",
+                )
+        else:
+            for tbl in self._live_scene.get_tables():
+                x, y = tbl.get_coordinates()
+                w, h = tbl.get_dimensions()
+                box = QRectF(rect.left() + x * scale, rect.top() + y * scale, w * scale, h * scale)
+                painter.setPen(QPen(QColor("#38BDF8"), 1.4, Qt.PenStyle.DashLine))
+                painter.setBrush(QColor(56, 189, 248, 25))
+                painter.drawRect(box)
 
         for person in self._live_scene.get_persons():
             x, y = person.get_coordinates()
@@ -457,6 +546,7 @@ class _EditConfigurationDialog(QDialog):
         floor_h_m: float,
         tables: list[dict],
         initial_scene: Scene | None = None,
+        sim_generator: SimpleStreamGenerator | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -469,6 +559,7 @@ class _EditConfigurationDialog(QDialog):
         self._stream_uri = stream_uri
         self._cap: cv2.VideoCapture | None = None
         self._video_timer: QTimer | None = None
+        self._external_sim_gen = sim_generator
         self._sim_fallback_gen: SimpleStreamGenerator | None = None
         self._sim_timer: QTimer | None = None
         self._has_external_scene = initial_scene is not None
@@ -606,7 +697,11 @@ class _EditConfigurationDialog(QDialog):
 
     def _start_stream_feed(self) -> None:
         if self._source_mode == "simple_generator":
-            self._sim_fallback_gen = SimpleStreamGenerator()
+            if self._external_sim_gen is not None:
+                self._canvas.set_sim_generator(self._external_sim_gen)
+            else:
+                self._sim_fallback_gen = SimpleStreamGenerator()
+                self._canvas.set_sim_generator(self._sim_fallback_gen)
             self._sim_timer = QTimer(self)
             self._sim_timer.timeout.connect(self._tick_sim_fallback)
             self._sim_timer.start(66)
@@ -726,7 +821,11 @@ class _EditConfigurationDialog(QDialog):
         mode = self._canvas.mode()
         pts_cnt = len(self._canvas.floor_points())
         tbl_cnt = len(self._tables)
-        action = "Click 4 floor corners (TL → TR → BR → BL)" if mode == "floor" else "Click 4 corners around a table"
+        action = (
+            "Click 4 floor corners (TL → TR → BR → BL)"
+            if mode == "floor"
+            else "Click 4 FLOOR-BASE corners around the table (on the floor, not tabletop)"
+        )
         self._status_lbl.setText(
             f"{action}  |  Cursor: ({self._last_cursor[0]:.1f}, {self._last_cursor[1]:.1f}) px  "
             f"|  2D Pts: {pts_cnt}/4  |  Tables: {tbl_cnt}"
@@ -1019,6 +1118,12 @@ class SettingsPage(QWidget):
         self._edit_cfg_btn.clicked.connect(self.open_edit_configuration_dialog)
         action_col.addWidget(self._edit_cfg_btn)
 
+        self._clear_tables_btn = QPushButton("Clear All Tables")
+        self._clear_tables_btn.setObjectName("OutlineButton")
+        self._clear_tables_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._clear_tables_btn.clicked.connect(self.clear_all_tables)
+        action_col.addWidget(self._clear_tables_btn)
+
         self._summary_lbl = QLabel("2D Points: 0/4\nTables: 0 configured")
         self._summary_lbl.setWordWrap(True)
         self._summary_lbl.setStyleSheet(
@@ -1177,12 +1282,26 @@ class SettingsPage(QWidget):
         )
 
         # Render configured static tables onto 2D Floor Map even when no stream frames are arriving yet
+        mapped_tables: list[MappedTable2D] = []
         if self.floor_mapper.is_calibrated():
-            mapped_tables = []
             for idx, t in enumerate(tables):
-                nx, ny = t.get("norm_pos", [0.5, 0.5])
-                mapped_tables.append(MappedTable2D(int(t.get("table_id", idx + 1)), float(nx), float(ny), 0))
+                if not _is_ui_configured_table(t):
+                    continue
+                tid = _safe_table_id(t.get("table_id"), idx + 1)
+                raw_poly = t.get("norm_polygon")
+                if isinstance(raw_poly, list) and len(raw_poly) == 4:
+                    nx, ny = t.get("norm_pos", [0.5, 0.5])
+                    norm_poly = tuple((float(p[0]), float(p[1])) for p in raw_poly)
+                else:
+                    _, poly_norm, _, norm_center = _project_table_corners(self.floor_mapper, t["camera_points"])
+                    nx, ny = norm_center
+                    norm_poly = tuple((float(p[0]), float(p[1])) for p in poly_norm)
+                mapped_tables.append(MappedTable2D(tid, float(nx), float(ny), 0, norm_polygon=norm_poly))
             self._map_preview.update_mapped_entities(mapped_tables, [], w_m, h_m)
+        else:
+            self._map_preview.update_mapped_entities([], [], w_m, h_m)
+            self._map_preview.set_floor_dimensions(w_m, h_m, calibrated=False)
+        self.mapped_entities_ready.emit(mapped_tables, [], w_m, h_m)
 
     def _refresh_real_preview_snapshot(self) -> None:
         """Grab a single snapshot frame if a local video file is selected in real-camera mode."""
@@ -1223,6 +1342,7 @@ class SettingsPage(QWidget):
             floor_h_m=h_m,
             tables=tables,
             initial_scene=self._last_scene,
+            sim_generator=self._generator_window.generator if self._generator_window is not None else None,
             parent=self,
         )
         self._active_edit_dialog = dlg
@@ -1232,6 +1352,13 @@ class SettingsPage(QWidget):
                 self.apply_edited_configuration(new_pts, new_w, new_h, new_tables, save=True)
         finally:
             self._active_edit_dialog = None
+
+    def clear_all_tables(self) -> None:
+        """Delete all configured tables for the active camera and persist to config.json."""
+        cam = self._active_camera()
+        cam["tables"] = []
+        self._write_config_file()
+        self._populate_active_camera_fields()
 
     def apply_edited_configuration(
         self,
@@ -1254,21 +1381,24 @@ class SettingsPage(QWidget):
             "floor_width_m": float(floor_w_m),
             "floor_height_m": float(floor_h_m),
         }
-        # Project each table's 4 camera corners into meters + normalized coordinates if calibrated
+        # Project each UI 4-point table into meters + normalized coordinates if calibrated
         processed_tables: list[dict] = []
         for idx, t in enumerate(tables):
             pts = t.get("camera_points") or []
+            if len(pts) != 4:
+                continue
+            tid = _safe_table_id(t.get("table_id"), len(processed_tables) + 1)
             entry = {
-                "table_id": int(t.get("table_id", idx + 1)),
-                "label": str(t.get("label", f"Table {idx + 1:02d}")),
+                "table_id": tid,
+                "label": str(t.get("label", f"Table {tid:02d}")),
                 "camera_points": pts,
             }
-            if len(pts) == 4 and self.floor_mapper.is_calibrated():
-                cx, cy = _table_centroid(pts)
-                xm, ym = self.floor_mapper.project_to_meters((cx, cy))
-                nx, ny = self.floor_mapper.project_to_normalized(xm, ym, clamp=True)
-                entry["floor_m"] = [round(xm, 2), round(ym, 2)]
-                entry["norm_pos"] = [round(nx, 4), round(ny, 4)]
+            if self.floor_mapper.is_calibrated():
+                poly_m, poly_norm, floor_center, norm_center = _project_table_corners(self.floor_mapper, pts)
+                entry["floor_m"] = floor_center
+                entry["norm_pos"] = norm_center
+                entry["floor_polygon_m"] = poly_m
+                entry["norm_polygon"] = poly_norm
             processed_tables.append(entry)
 
         cam["tables"] = processed_tables
@@ -1314,13 +1444,41 @@ class SettingsPage(QWidget):
                 )
                 mapped_customers.append(MappedCustomer2D(person.get_track_id(), xm, ym, nx, ny))
 
-        # 2D Mapping shows ONLY tables defined in config.json (never raw CV/Sim table boxes)
+        # 2D Mapping shows ONLY 4-point tables defined via UI in config.json (never raw CV/Sim table boxes)
         mapped_tables: list[MappedTable2D] = []
         for idx, ct in enumerate(configured_tables):
-            nx, ny = ct.get("norm_pos", [0.5, 0.5])
-            xm, ym = ct.get("floor_m", [4.0, 3.0])
-            occ = sum(1 for c in mapped_customers if ((c.x_m - xm) ** 2 + (c.y_m - ym) ** 2) ** 0.5 <= 1.2)
-            mapped_tables.append(MappedTable2D(int(ct.get("table_id", idx + 1)), float(nx), float(ny), occ))
+            if not _is_ui_configured_table(ct):
+                continue
+            tid = _safe_table_id(ct.get("table_id"), idx + 1)
+            raw_poly_norm = ct.get("norm_polygon")
+            raw_poly_m = ct.get("floor_polygon_m")
+            if isinstance(raw_poly_norm, list) and len(raw_poly_norm) == 4 and isinstance(raw_poly_m, list) and len(raw_poly_m) == 4:
+                nx, ny = ct.get("norm_pos", [0.5, 0.5])
+                xm, ym = ct.get("floor_m", [4.0, 3.0])
+                poly_m = raw_poly_m
+                norm_poly = tuple((float(p[0]), float(p[1])) for p in raw_poly_norm)
+            else:
+                poly_m, poly_norm, floor_center, norm_center = _project_table_corners(
+                    self.floor_mapper, ct["camera_points"]
+                )
+                xm, ym = floor_center
+                nx, ny = norm_center
+                norm_poly = tuple((float(p[0]), float(p[1])) for p in poly_norm)
+
+            xs_m = [float(p[0]) for p in poly_m]
+            ys_m = [float(p[1]) for p in poly_m]
+            min_x, max_x = min(xs_m), max(xs_m)
+            min_y, max_y = min(ys_m), max(ys_m)
+            occ = sum(
+                1
+                for c in mapped_customers
+                if (
+                    max(0.0, min_x - c.x_m, c.x_m - max_x) ** 2
+                    + max(0.0, min_y - c.y_m, c.y_m - max_y) ** 2
+                ) ** 0.5
+                <= 0.65
+            )
+            mapped_tables.append(MappedTable2D(tid, float(nx), float(ny), occ, norm_polygon=norm_poly))
 
         self._map_preview.update_mapped_entities(
             mapped_tables,
@@ -1376,6 +1534,7 @@ class SettingsPage(QWidget):
         if self._generator_window is None:
             self._generator_window = SimpleStreamGeneratorWindow()
             self._generator_window.scene_generated.connect(self._on_scene_received)
+        self._preview_canvas.set_sim_generator(self._generator_window.generator)
         self._generator_window.show()
         self._generator_window.raise_()
         self._generator_window.activateWindow()
@@ -1417,10 +1576,10 @@ class SettingsPage(QWidget):
                     "tables": [],
                 }
             ]
-        # Backfill zone_name if absent in legacy config.json
+        # Backfill zone_name if absent in legacy config.json and keep only UI 4-point tables
         for idx, z in enumerate(self._config_data["zones"]):
             z.setdefault("zone_name", _APP_ZONE_NAMES[idx % len(_APP_ZONE_NAMES)])
-            z.setdefault("tables", [])
+            z["tables"] = [t for t in (z.get("tables") or []) if _is_ui_configured_table(t)]
 
         # Migrate top-level calibration into camera 0 if camera 0 doesn't have its own yet
         if "calibration" in self._config_data and "calibration" not in self._config_data["zones"][0]:
