@@ -2,6 +2,7 @@ import json
 import math
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -187,3 +188,52 @@ def test_osnet_preprocess_shape_and_finiteness():
     processed = embedder._preprocess(np.zeros((10, 20, 3), dtype=np.uint8))
     assert processed.shape == (3, 256, 128)
     assert np.isfinite(processed).all()
+
+
+def fake_torch(monkeypatch, checkpoint, model_keys=("conv.weight", "classifier.weight")):
+    """Install minimal torch/torchreid stand-ins and record what gets built."""
+
+    built = {}
+
+    class Model:
+        def state_dict(self):
+            return {key: np.zeros(2) for key in model_keys}
+
+        def load_state_dict(self, state, strict):
+            built["loaded"] = sorted(state)
+
+        def to(self, device):
+            return self
+
+        def eval(self):
+            return self
+
+        def parameters(self):
+            return []
+
+    def build_model(name, **kwargs):
+        built.update(kwargs)
+        return Model()
+
+    torch = SimpleNamespace(
+        load=lambda path, **kwargs: checkpoint,
+        cuda=SimpleNamespace(is_available=lambda: False),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "torchreid", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "torchreid.models", SimpleNamespace(build_model=build_model))
+    return built
+
+
+def test_osnet_refuses_to_load_without_a_reid_checkpoint(monkeypatch):
+    built = fake_torch(monkeypatch, {})
+    with pytest.raises(ValueError, match="model_path is required"):
+        OSNetEmbedder(device="cpu")._load_model()
+    assert not built
+
+
+def test_osnet_never_requests_pretrained_downloads(monkeypatch):
+    checkpoint = {"conv.weight": np.ones(2), "classifier.weight": np.ones(2)}
+    built = fake_torch(monkeypatch, checkpoint)
+    OSNetEmbedder(model_path="reid.pth", device="cpu")._load_model()
+    assert built["pretrained"] is False

@@ -99,6 +99,10 @@ nested value is absent.
 Important configuration rules:
 
 - Detector `model_path` and ReID `model_path` are different artifacts.
+- `reid.model_path` is required when ReID is enabled. Use a ReID-trained
+  checkpoint (for example the MSMT17 weights in the Torchreid model zoo); there
+  is no ImageNet fallback and nothing is downloaded at runtime. Embeddings
+  enrolled with different weights must be re-enrolled.
 - `matching_threshold` remains the tracker motion threshold, not an OSNet
   cosine threshold. Use `reid.match_threshold` and `reid.margin_threshold`
   for appearance matching; calibrate both on held-out target footage.

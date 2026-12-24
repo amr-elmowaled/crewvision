@@ -453,6 +453,11 @@ class OSNetEmbedder:
     def _load_model(self):
         if self._model is not None and self._torch is not None:
             return self._model, self._torch
+        if not self.model_path:
+            raise ValueError(
+                "reid.model_path is required: set it to a ReID-trained OSNet "
+                "checkpoint (ImageNet weights cannot tell people apart)"
+            )
         try:
             import torch
 
@@ -475,34 +480,33 @@ class OSNetEmbedder:
             self.model_name,
             num_classes=1000,
             loss="softmax",
-            pretrained=self.model_path is None,
+            pretrained=False,
             use_gpu=use_gpu,
         )
-        if self.model_path:
-            try:
-                state_dict = torch.load(
-                    self.model_path, map_location=device, weights_only=True
-                )
-            except TypeError:  # older torch versions
-                state_dict = torch.load(self.model_path, map_location=device)
-            if isinstance(state_dict, Mapping) and "state_dict" in state_dict:
-                state_dict = state_dict["state_dict"]
-            cleaned = {
-                str(key).removeprefix("module."): value
-                for key, value in dict(state_dict).items()
-            }
-            # ReID checkpoints often use a different training-classifier size
-            # than the placeholder num_classes=1000 model. Eval-time feature
-            # extraction does not need the classifier, so load only
-            # shape-compatible weights (strict=False alone still rejects
-            # size mismatches in current PyTorch).
-            model_state = model.state_dict()
-            compatible = {
-                key: value
-                for key, value in cleaned.items()
-                if key in model_state and getattr(value, "shape", None) == model_state[key].shape
-            }
-            model.load_state_dict(compatible, strict=False)
+        try:
+            state_dict = torch.load(
+                self.model_path, map_location=device, weights_only=True
+            )
+        except TypeError:  # older torch versions
+            state_dict = torch.load(self.model_path, map_location=device)
+        if isinstance(state_dict, Mapping) and "state_dict" in state_dict:
+            state_dict = state_dict["state_dict"]
+        cleaned = {
+            str(key).removeprefix("module."): value
+            for key, value in dict(state_dict).items()
+        }
+        # ReID checkpoints often use a different training-classifier size
+        # than the placeholder num_classes=1000 model. Eval-time feature
+        # extraction does not need the classifier, so load only
+        # shape-compatible weights (strict=False alone still rejects
+        # size mismatches in current PyTorch).
+        model_state = model.state_dict()
+        compatible = {
+            key: value
+            for key, value in cleaned.items()
+            if key in model_state and getattr(value, "shape", None) == model_state[key].shape
+        }
+        model.load_state_dict(compatible, strict=False)
         model = model.to(device)
         model.eval()
         for parameter in model.parameters():
