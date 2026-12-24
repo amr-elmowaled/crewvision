@@ -271,35 +271,62 @@ class StaffIdentityResolver:
             self._schedule_after_decision(state, ts)
             return
 
-        if self._candidate_owned_by_other_track(state, candidate, ts):
-            self._apply_indeterminate(state, ts, retry_interval=None)
-            state.next_due_at = ts + self.policy.acquisition_interval_seconds
-            return
-
+        # Evidence is collected even while another track owns the candidate;
+        # otherwise two tracks holding each other's ID could never recover.
         if state.pending_staff_id != candidate:
             state.pending_staff_id = candidate
             state.pending_timestamps = [ts]
         else:
             state.pending_timestamps.append(ts)
 
+        state.no_match_streak = 0
+        if self._is_ready(state, ts):
+            if self._owner_of(candidate, state, ts) is None:
+                self._commit(state, ts)
+                return
+            cycle = self._swap_cycle(state, ts)
+            if cycle:
+                for member in cycle:
+                    self._commit(member, ts)
+                return
+        state.next_due_at = ts + self.policy.acquisition_interval_seconds
+
+    def _is_ready(self, state: TrackIdentityState, ts: float) -> bool:
+        """Whether the pending candidate has enough recent matches."""
+
+        if state.pending_staff_id is None:
+            return False
         cutoff = ts - self.policy.confirm_window_seconds
         state.pending_timestamps = [
             item for item in state.pending_timestamps if item >= cutoff
         ]
-        state.no_match_streak = 0
         required = (
             self.policy.switch_matches
             if state.identity_state == "staff"
             else self.policy.confirm_matches
         )
-        if len(state.pending_timestamps) >= required:
-            state.staff_id = candidate
-            state.identity_state = "staff"
-            self._clear_pending(state)
-            state.last_decision_at = ts
-            self._schedule_after_decision(state, ts)
-        else:
-            state.next_due_at = ts + self.policy.acquisition_interval_seconds
+        return len(state.pending_timestamps) >= required
+
+    def _commit(self, state: TrackIdentityState, ts: float) -> None:
+        state.staff_id = state.pending_staff_id
+        state.identity_state = "staff"
+        self._clear_pending(state)
+        state.last_decision_at = ts
+        self._schedule_after_decision(state, ts)
+
+    def _swap_cycle(
+        self, state: TrackIdentityState, ts: float
+    ) -> Optional[list[TrackIdentityState]]:
+        """Tracks that are all ready to take each other's IDs, or ``None``."""
+
+        cycle = [state]
+        while True:
+            owner = self._owner_of(cycle[-1].pending_staff_id, cycle[-1], ts)
+            if owner is state:
+                return cycle
+            if owner is None or owner in cycle or not self._is_ready(owner, ts):
+                return None
+            cycle.append(owner)
 
     def _apply_no_match(self, state: TrackIdentityState, ts: float) -> None:
         state.indeterminate_streak = 0
@@ -362,9 +389,11 @@ class StaffIdentityResolver:
         exponent = min(max(0, int(streak) - 1), 4)
         return min(self.policy.max_backoff_seconds, base_seconds * (2**exponent))
 
-    def _candidate_owned_by_other_track(
-        self, state: TrackIdentityState, candidate: str, ts: float
-    ) -> bool:
+    def _owner_of(
+        self, candidate: Optional[str], state: TrackIdentityState, ts: float
+    ) -> Optional[TrackIdentityState]:
+        """Another recently seen track in the zone committed to ``candidate``."""
+
         cutoff = ts - self.policy.assignment_grace_seconds
         for other in self._states.values():
             if other is state or other.zone_id != state.zone_id:
@@ -372,8 +401,8 @@ class StaffIdentityResolver:
             if other.identity_state != "staff" or other.staff_id != candidate:
                 continue
             if other.last_seen_at is not None and other.last_seen_at >= cutoff:
-                return True
-        return False
+                return other
+        return None
 
     @staticmethod
     def _clear_pending(state: TrackIdentityState) -> None:

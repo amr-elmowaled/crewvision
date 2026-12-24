@@ -158,3 +158,42 @@ def test_gallery_reload_helpers_invalidate_removed_and_requeue_nonstaff():
 def test_policy_rejects_invalid_counts():
     with pytest.raises(ValueError):
         ReIDPolicy(confirm_matches=0)
+
+
+def run_scheduled(resolver, truth, start, frames=100):
+    """Feed matches at 5 FPS, only when the scheduler says a track is due."""
+
+    for index in range(frames):
+        ts = start + index * 0.2
+        for track_id in truth:
+            resolver.touch("zone-a", track_id, ts)
+        due = [t for t in truth if resolver.is_due("zone-a", t, ts)]
+        resolver.apply_observations(
+            "zone-a", ts, [observation(t, "match", truth[t], 0.9) for t in due], due
+        )
+        committed = [resolver.snapshot("zone-a", t).staff_id for t in truth]
+        known = [staff_id for staff_id in committed if staff_id is not None]
+        assert len(known) == len(set(known)), "one employee on two tracks"
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {1: "ST-002", 2: "ST-001"},
+        {1: "ST-002", 2: "ST-003", 3: "ST-001"},
+    ],
+)
+def test_tracks_holding_each_others_ids_are_corrected(wrong):
+    resolver = StaffIdentityResolver()
+    right = {track_id: f"ST-00{track_id}" for track_id in wrong}
+    run_scheduled(resolver, wrong, 0.0)
+    run_scheduled(resolver, right, 20.0)
+    assert {t: resolver.snapshot("zone-a", t).staff_id for t in right} == right
+
+
+def test_one_sided_claim_cannot_take_an_owned_id():
+    resolver = StaffIdentityResolver()
+    run_scheduled(resolver, {1: "ST-001", 2: "ST-002"}, 0.0)
+    run_scheduled(resolver, {1: "ST-001", 2: "ST-001"}, 20.0)
+    assert resolver.snapshot("zone-a", 1).staff_id == "ST-001"
+    assert resolver.snapshot("zone-a", 2).staff_id == "ST-002"
