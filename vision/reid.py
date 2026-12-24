@@ -506,6 +506,20 @@ class OSNetEmbedder:
             for key, value in cleaned.items()
             if key in model_state and getattr(value, "shape", None) == model_state[key].shape
         }
+        # Every feature-extraction weight must come from the checkpoint,
+        # otherwise part or all of the network stays randomly initialized.
+        missing = sorted(
+            key
+            for key in model_state
+            if key not in compatible
+            and not key.startswith("classifier.")
+            and not key.endswith("num_batches_tracked")
+        )
+        if missing:
+            raise ValueError(
+                f"checkpoint {self.model_path!r} does not fit {self.model_name}: "
+                f"{len(missing)} weights missing or mis-shaped, e.g. {missing[:3]}"
+            )
         model.load_state_dict(compatible, strict=False)
         model = model.to(device)
         model.eval()

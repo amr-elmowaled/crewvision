@@ -237,3 +237,32 @@ def test_osnet_never_requests_pretrained_downloads(monkeypatch):
     built = fake_torch(monkeypatch, checkpoint)
     OSNetEmbedder(model_path="reid.pth", device="cpu")._load_model()
     assert built["pretrained"] is False
+
+
+@pytest.mark.parametrize(
+    "checkpoint",
+    [
+        {},
+        {"wrong.weight": np.ones(2)},
+        {"conv.weight": np.ones(3)},
+        {"classifier.weight": np.ones(2)},
+    ],
+)
+def test_osnet_rejects_checkpoint_that_leaves_backbone_unloaded(monkeypatch, checkpoint):
+    built = fake_torch(monkeypatch, checkpoint)
+    with pytest.raises(ValueError, match="does not fit"):
+        OSNetEmbedder(model_path="bad.pth", device="cpu")._load_model()
+    assert "loaded" not in built
+
+
+def test_osnet_accepts_wrapped_checkpoint_with_other_classifier_size(monkeypatch):
+    checkpoint = {
+        "state_dict": {"module.conv.weight": np.ones(2), "module.classifier.weight": np.ones(9)}
+    }
+    built = fake_torch(
+        monkeypatch,
+        checkpoint,
+        model_keys=("conv.weight", "bn.num_batches_tracked", "classifier.weight"),
+    )
+    OSNetEmbedder(model_path="ok.pth", device="cpu")._load_model()
+    assert built["loaded"] == ["conv.weight"]
