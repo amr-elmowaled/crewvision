@@ -396,3 +396,38 @@ def test_existing_valid_config_and_scene_contract(tmp_path):
     assert len(zone["frame_region"]) == 4
     assert zone["tables"]
     assert zone["tables"][0]["region"]
+
+
+def publish_and_process(engine, timestamp):
+    zone = engine._zones[0]
+    engine._publish_frame(zone, frame(), timestamp)
+    return engine._process_zone(zone, engine._take_latest(zone))
+
+
+def test_slow_processing_does_not_empty_the_scene(tmp_path):
+    engine = make_engine(tmp_path, FakeDetector())
+    zone = engine._zones[0]
+    try:
+        track_ids = []
+        for index in range(5):
+            # Frames keep arriving every 0.2 s, but only every 2 s is processed.
+            start = 1.0 + index * 2.0
+            for step in range(10):
+                engine._publish_frame(zone, frame(), start + step * 0.2)
+            scene = engine._process_zone(zone, engine._take_latest(zone))
+            track_ids.append([p.get_track_id() for p in scene.get_persons()])
+        assert track_ids == [[], [1], [1], [1], [1]]
+    finally:
+        engine.close()
+
+
+def test_stream_outage_still_resets_tracks(tmp_path):
+    engine = make_engine(tmp_path, FakeDetector())
+    try:
+        publish_and_process(engine, 1.0)
+        assert publish_and_process(engine, 1.2).get_persons()
+        # No frames at all for 3 s: the old track must not be continued.
+        assert publish_and_process(engine, 4.2).get_persons() == []
+        assert publish_and_process(engine, 4.4).get_persons()[0].get_track_id() == 2
+    finally:
+        engine.close()

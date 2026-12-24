@@ -99,3 +99,12 @@ def test_invalid_detections_do_not_crash_tracker():
         0.0,
     )
     assert output == []
+
+
+def test_very_long_gap_drops_all_tracks():
+    tracker = make_tracker()
+    detection = Detection((100.0, 100.0, 120.0, 180.0), 0.9)
+    tracker.update([detection], 0.0)
+    first = tracker.update([detection], 0.2)[0].track_id
+    assert tracker.update([detection], 30.0) == []
+    assert tracker.update([detection], 30.2)[0].track_id != first

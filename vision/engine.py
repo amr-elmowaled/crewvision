@@ -71,6 +71,8 @@ class _ZoneState:
     latest_frame: Optional[np.ndarray] = None
     latest_timestamp: Optional[float] = None
     latest_sequence: int = 0
+    stream_epoch: int = 0  # bumped by capture after a stream outage
+    tracked_epoch: int = 0  # epoch the tracker state belongs to
     processed_sequence: int = 0
     latest_lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -86,6 +88,7 @@ class _PendingFrame:
     frame: np.ndarray
     timestamp: float
     sequence: int
+    epoch: int = 0
 
 
 def _finite_number(value: object, name: str) -> float:
@@ -668,13 +671,23 @@ class VisionEngine:
                 reconnect_delay = 1.0
                 owned_frame = frame.copy()
                 captured_at = time.time()
-                with zone.latest_lock:
-                    zone.latest_sequence += 1
-                    zone.latest_frame = owned_frame
-                    zone.latest_timestamp = captured_at
+                self._publish_frame(zone, owned_frame, captured_at)
         finally:
             if capture is not None:
                 capture.release()
+
+    def _publish_frame(
+        self, zone: _ZoneState, frame: np.ndarray, captured_at: float
+    ) -> None:
+        """Store the newest frame and note any outage in the stream itself."""
+
+        with zone.latest_lock:
+            previous = zone.latest_timestamp
+            if previous is not None and captured_at - previous > self._lost_seconds:
+                zone.stream_epoch += 1
+            zone.latest_sequence += 1
+            zone.latest_frame = frame
+            zone.latest_timestamp = captured_at
 
     @staticmethod
     def _open_capture(stream: str | int) -> Optional[cv2.VideoCapture]:
@@ -715,7 +728,10 @@ class VisionEngine:
             # this immutable-in-practice frame while holding no lock.
             frame = zone.latest_frame
             captured_at = zone.latest_timestamp
-        return _PendingFrame(frame=frame, timestamp=captured_at, sequence=sequence)
+            epoch = zone.stream_epoch
+        return _PendingFrame(
+            frame=frame, timestamp=captured_at, sequence=sequence, epoch=epoch
+        )
 
     def _producer_loop(self) -> None:
         try:
@@ -788,6 +804,9 @@ class VisionEngine:
                 continue
             detections.append(Detection(bbox=full_box, confidence=confidence))
 
+        if pending.epoch != zone.tracked_epoch:
+            zone.tracker.reset()
+            zone.tracked_epoch = pending.epoch
         matches: list[TrackMatch] = zone.tracker.update(detections, timestamp)
         people = self._build_tracked_people(
             zone, frame_width, frame_height, matches, timestamp
