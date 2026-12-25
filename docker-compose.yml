@@ -1,0 +1,32 @@
+# CrewVision local PostgreSQL 16 service for Semester 1 Silver-layer hookup (APP-04).
+# Copy `.env.example` to `.env` if you want to override defaults locally.
+# On first container boot, PostgreSQL executes mounted scripts in alphanumeric order:
+#   001_config_schema.sql -> 002_silver_schema.sql
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: crewvision-postgres
+    restart: unless-stopped
+    environment:
+      # Credentials default to local dev-only values; override via `.env` on LAN hosts.
+      POSTGRES_USER: ${POSTGRES_USER:-crewvision}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-crewvision_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-crewvision}
+      # Store session/server clock in UTC so tstzrange bounds stay unambiguous across DST.
+      TZ: ${TZ:-UTC}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # Named volume persists PostgreSQL data across container restarts.
+      - crewvision_pgdata:/var/lib/postgresql/data
+      # Read-only mount auto-initializes config.* and silver.* schemas on empty volumes.
+      - ./db/sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-crewvision} -d ${POSTGRES_DB:-crewvision}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  crewvision_pgdata:

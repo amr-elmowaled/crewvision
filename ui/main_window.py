@@ -10,6 +10,7 @@ from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QHBoxLayout, QMainWindow, QStackedWidget, QWidget
 
 from analytics.pipeline import AnalyticsPipeline
+from db import DatabaseSettings, SilverEventWriter, load_database_settings
 from ui.pages.analytics_page import AnalyticsPage
 from ui.pages.overview_page import OverviewPage
 from ui.pages.placeholder_page import PlaceholderPage
@@ -66,6 +67,16 @@ class CrewVisionMainWindow(QMainWindow):
         self.analytics_pipeline: AnalyticsPipeline = self._pipelines[self._active_source]
         # In-memory Silver event queue ready for PostgreSQL Silver DB Writer (APP-04)
         self.silver_event_queue: deque[dict] = deque(maxlen=2000)
+        # Background PostgreSQL writer drains only real `cv_engine` events off the UI thread.
+        self._db_settings: DatabaseSettings = load_database_settings()
+        self.db_writer: SilverEventWriter | None = None
+        if self._db_settings.enabled:
+            self.db_writer = SilverEventWriter(
+                settings=self._db_settings,
+                event_queue=self.silver_event_queue,
+                config_path=_DEFAULT_CONFIG_PATH,
+            )
+            self.db_writer.start()
         self._source_has_scenes: dict[str, bool] = {"cv_engine": False, "simple_generator": False}
 
         self._init_default_pages()
@@ -223,10 +234,19 @@ class CrewVisionMainWindow(QMainWindow):
         self.sidebar.set_current_page(key)
 
     def _on_settings_config_updated(self) -> None:
-        """Sync both pipelines when floor calibration or tables change in SettingsPage."""
+        """Sync both pipelines and PostgreSQL config.* when SettingsPage changes calibration/tables."""
         if _DEFAULT_CONFIG_PATH.exists():
             for pipeline in self._pipelines.values():
                 pipeline.reload_config_file(_DEFAULT_CONFIG_PATH)
+        # Request async DB sync so saving Settings never blocks the PyQt6 event loop.
+        if self.db_writer is not None:
+            self.db_writer.request_config_sync()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        """Flush and stop the background SilverEventWriter cleanly before window teardown."""
+        if self.db_writer is not None:
+            self.db_writer.stop(timeout=2.0)
+        super().closeEvent(event)
 
     def _on_pipeline_source_changed(self, mode: str) -> None:
         """Switch active analytics pipeline when the Settings radio button toggles Simulator <-> Live Stream."""
@@ -246,8 +266,10 @@ class CrewVisionMainWindow(QMainWindow):
             return
         result = self._pipelines[source].process_scene(scene)
         self._source_has_scenes[source] = True
-        # NEVER persist Simulator test data to the database — only real Live Stream ("cv_engine") events!
-        if source == "cv_engine":
+        # Persist real Live Stream ("cv_engine") events only, unless CREWVISION_DB_ALLOW_SIMULATOR=true.
+        if source == "cv_engine" or (
+            source == "simple_generator" and self._db_settings.allow_simulator
+        ):
             for ev in result.events:
                 # Ready for PostgreSQL Silver DB Writer (APP-04) to drain asynchronously
                 self.silver_event_queue.append(ev.to_dict())
