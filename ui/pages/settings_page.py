@@ -7,7 +7,7 @@ import json
 import re
 import socket
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import cv2
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
@@ -16,7 +16,6 @@ from PyQt6.QtWidgets import (
     QButtonGroup,
     QDialog,
     QDoubleSpinBox,
-    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -472,7 +471,7 @@ class _CameraStreamCanvas(QWidget):
             painter.drawText(
                 rect.adjusted(12, 28, -12, -12),
                 Qt.AlignmentFlag.AlignCenter,
-                self._stream_status_note or "Camera Stream Offline — click 'Edit Configuration' to configure or attach video/RTSP",
+                self._stream_status_note or "Camera Stream Offline — click 'Edit Configuration' to configure RTSP stream & 2D mapping",
             )
 
     def _paint_live_scene_overlay(self, painter: QPainter, rect: QRectF, scale: float) -> None:
@@ -712,19 +711,14 @@ class _EditConfigurationDialog(QDialog):
 
         if not self._stream_uri:
             return
-        is_rtsp = self._stream_uri.lower().startswith("rtsp://")
-        if is_rtsp:
-            if not self._is_rtsp_reachable(self._stream_uri):
-                self._canvas.set_stream_note("RTSP stream offline — you can still mark 2D points & tables")
-                return
-        elif not Path(self._stream_uri).exists():
-            self._canvas.set_stream_note(f"Video file not found: {self._stream_uri}")
+        if not self._is_rtsp_reachable(self._stream_uri):
+            self._canvas.set_stream_note("RTSP stream offline — you can still mark 2D points & tables")
             return
 
-        cap = cv2.VideoCapture(self._stream_uri)
+        cap = cv2.VideoCapture(self._stream_uri, cv2.CAP_FFMPEG)
         if not cap.isOpened():
             cap.release()
-            self._canvas.set_stream_note(f"Stream unreachable: {self._stream_uri} (you can still mark coordinates)")
+            self._canvas.set_stream_note("RTSP stream unreachable — you can still mark 2D points & tables")
             return
 
         self._cap = cap
@@ -742,12 +736,7 @@ class _EditConfigurationDialog(QDialog):
             return
         ok, frame = self._cap.read()
         if not ok:
-            # Loop local video files for continuous preview
-            if self._stream_uri and not self._stream_uri.lower().startswith("rtsp://"):
-                self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                ok, frame = self._cap.read()
-            if not ok:
-                return
+            return
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb.shape
         qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
@@ -919,7 +908,7 @@ class SettingsPage(QWidget):
         sec_title = QLabel("1. Stream Source & Camera Selection")
         sec_title.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; font-size: 16px; font-weight: 700; border: none;")
         sec_sub = QLabel(
-            "Choose between Real Cameras / Local Video (CV Team Engine) or the 15 FPS Simple Stream Generator. "
+            "Choose between Real RTSP Cameras (CV Team Engine) or the 15 FPS Simple Stream Generator. "
             "Both share the same per-camera 2D calibration and table configuration flow."
         )
         sec_sub.setWordWrap(True)
@@ -974,8 +963,8 @@ class SettingsPage(QWidget):
 
         self._cv_tag = _SourceTagCard(
             "CV Team VisionEngine",
-            "Passes RTSP camera or local video file through the CV Team detection & tracking pipeline.",
-            "External Input → CV Team",
+            "Streams live RTSP camera feeds through the CV Team detection & tracking pipeline.",
+            "RTSP Stream → CV Team",
             "live_view",
         )
         self._cv_tag.clicked.connect(lambda: self._apply_source_mode("cv_engine", open_generator=False))
@@ -1032,7 +1021,7 @@ class SettingsPage(QWidget):
 
         layout.addWidget(cam_bar)
 
-        # Real Camera / Video Input Panel
+        # RTSP Camera Input Panel
         self._cv_panel = QFrame()
         self._cv_panel.setStyleSheet(
             f"QFrame {{ background-color: {Colors.BG_SUBTLE}; border: 1px solid {Colors.BORDER}; border-radius: 10px; }}"
@@ -1043,11 +1032,6 @@ class SettingsPage(QWidget):
 
         form = QFormLayout()
         form.setSpacing(8)
-
-        self._input_type_combo = CleanComboBox()
-        self._input_type_combo.addItems(["RTSP Camera Stream", "Local Video File (→ CV Team)"])
-        self._input_type_combo.currentTextChanged.connect(self._on_cv_input_type_changed)
-        form.addRow("Input Type:", self._input_type_combo)
 
         self._ip_edit = QLineEdit("192.168.1.100")
         self._port_spin = QSpinBox()
@@ -1063,19 +1047,6 @@ class SettingsPage(QWidget):
         form.addRow("Stream Name:", self._stream_edit)
         form.addRow("Username:", self._user_edit)
         form.addRow("Password:", self._pass_edit)
-
-        video_row = QHBoxLayout()
-        video_row.setSpacing(8)
-        self._video_path_edit = QLineEdit()
-        self._video_path_edit.setPlaceholderText("Select an .mp4 / .avi video for real-frame preview & CV Team...")
-        browse_btn = QPushButton("Browse")
-        browse_btn.setObjectName("OutlineButton")
-        browse_btn.clicked.connect(self._on_browse_video)
-        video_row.addWidget(self._video_path_edit, stretch=1)
-        video_row.addWidget(browse_btn)
-        self._video_row_widget = QWidget()
-        self._video_row_widget.setLayout(video_row)
-        form.addRow("Video File:", self._video_row_widget)
 
         cv_layout.addLayout(form)
 
@@ -1221,18 +1192,18 @@ class SettingsPage(QWidget):
         return zones[self._active_cam_idx]
 
     def _active_stream_uri(self) -> str | None:
-        if "Video" in self._input_type_combo.currentText():
-            vp = self._video_path_edit.text().strip()
-            return vp or None
         ip = self._ip_edit.text().strip()
         if not ip:
             return None
         user = self._user_edit.text().strip()
         pwd = self._pass_edit.text()
         port = self._port_spin.value()
-        stream = self._stream_edit.text().strip() or "stream1"
-        if user and pwd:
-            return f"rtsp://{user}:{pwd}@{ip}:{port}/{stream}"
+        stream = (self._stream_edit.text().strip() or "stream1").lstrip("/")
+        if user:
+            auth = quote(user, safe="")
+            if pwd:
+                auth += f":{quote(pwd, safe='')}"
+            return f"rtsp://{auth}@{ip}:{port}/{stream}"
         return f"rtsp://{ip}:{port}/{stream}"
 
     def _refresh_camera_combo(self, select_idx: int | None = None) -> None:
@@ -1279,12 +1250,9 @@ class SettingsPage(QWidget):
         cam = self._active_camera()
         self._zone_spin.setValue(int(cam.get("zone_id", 51)))
         self._zone_name_combo.setCurrentText(str(cam.get("zone_name", "Main Hall")))
-        self._input_type_combo.setCurrentText(str(cam.get("input_type", "RTSP Camera Stream")))
         self._ip_edit.setText(str(cam.get("camera_ip", "192.168.1.100")))
         self._port_spin.setValue(int(cam.get("camera_port", 554)))
         self._stream_edit.setText(str(cam.get("stream", "stream1")))
-        self._video_path_edit.setText(str(cam.get("video_path", self._config_data.get("video_path", ""))))
-        self._on_cv_input_type_changed(self._input_type_combo.currentText())
 
         cal = cam.get("calibration") or self._config_data.get("calibration") or {}
         pts = cal.get("camera_points") or []
@@ -1314,7 +1282,6 @@ class SettingsPage(QWidget):
             self._map_preview.set_floor_dimensions(w_m, h_m, calibrated=False)
 
         self._update_summary_and_preview_map()
-        self._refresh_real_preview_snapshot()
 
     def _update_summary_and_preview_map(self) -> None:
         cam = self._active_camera()
@@ -1351,25 +1318,6 @@ class SettingsPage(QWidget):
             self._map_preview.update_mapped_entities([], [], w_m, h_m)
             self._map_preview.set_floor_dimensions(w_m, h_m, calibrated=False)
         self.mapped_entities_ready.emit(mapped_tables, [], w_m, h_m, [])
-
-    def _refresh_real_preview_snapshot(self) -> None:
-        """Grab a single snapshot frame if a local video file is selected in real-camera mode."""
-        if self._source_mode != "cv_engine":
-            self._preview_canvas.set_video_frame(None)
-            return
-        uri = self._active_stream_uri()
-        if uri and not uri.lower().startswith("rtsp://") and Path(uri).exists():
-            cap = cv2.VideoCapture(uri)
-            ok, frame = cap.read() if cap.isOpened() else (False, None)
-            cap.release()
-            if ok and frame is not None:
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                h, w, ch = rgb.shape
-                self._preview_canvas.set_video_frame(
-                    QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
-                )
-                return
-        self._preview_canvas.set_video_frame(None)
 
     def open_edit_configuration_dialog(self) -> None:
         """Open the large live stream editor with 'Add 2D Mapping Points' and 'Add Table'."""
@@ -1563,20 +1511,6 @@ class SettingsPage(QWidget):
             mapped_customers,
         )
 
-    def _on_cv_input_type_changed(self, text: str) -> None:
-        self._video_row_widget.setEnabled("Video" in text)
-
-    def _on_browse_video(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select Video File for CV Team",
-            "",
-            "Video Files (*.mp4 *.avi *.mkv *.mov);;All Files (*)",
-        )
-        if path:
-            self._video_path_edit.setText(path)
-            self._refresh_real_preview_snapshot()
-
     def _apply_source_mode(self, mode: str, open_generator: bool, persist: bool = True) -> None:
         self._source_mode = mode
         is_gen = mode == "simple_generator"
@@ -1606,7 +1540,7 @@ class SettingsPage(QWidget):
                 self.open_generator_window()
         else:
             self._active_pill.set_state("● Pipeline: Live Stream (CV Engine)", True)
-            self._refresh_real_preview_snapshot()
+            self._preview_canvas.set_video_frame(None)
 
         # Clear stale entities from the other pipeline on all 2D maps immediately
         self._update_summary_and_preview_map()
@@ -1635,15 +1569,11 @@ class SettingsPage(QWidget):
         cam = self._active_camera()
         cam["zone_id"] = self._zone_spin.value()
         cam["zone_name"] = self._zone_name_combo.currentText().strip() or "Main Hall"
-        cam["input_type"] = self._input_type_combo.currentText()
+        cam["input_type"] = "RTSP Camera Stream"
         cam["camera_ip"] = self._ip_edit.text().strip()
         cam["camera_port"] = self._port_spin.value()
         cam["stream"] = self._stream_edit.text().strip()
-        vp = self._video_path_edit.text().strip()
-        if vp:
-            cam["video_path"] = vp
-        else:
-            cam.pop("video_path", None)
+        cam.pop("video_path", None)
 
     def _load_config(self) -> None:
         if self._config_path.exists():
@@ -1681,8 +1611,7 @@ class SettingsPage(QWidget):
         self._config_data["username"] = self._user_edit.text().strip()
         self._config_data["password"] = self._pass_edit.text()
         self._config_data["stream_source"] = self._source_mode
-        if self._video_path_edit.text().strip():
-            self._config_data["video_path"] = self._video_path_edit.text().strip()
+        self._config_data.pop("video_path", None)
         self._config_path.write_text(json.dumps(self._config_data, indent=4), encoding="utf-8")
 
     def _on_save_camera_clicked(self) -> None:
