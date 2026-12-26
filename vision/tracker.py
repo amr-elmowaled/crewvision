@@ -229,6 +229,7 @@ class ZoneTracker:
         matching_threshold: float = 0.65,
         lost_seconds: float = 1.5,
         min_hits: int = 2,
+        max_gap_seconds: float = 10.0,
     ) -> None:
         if not 0.0 <= low_threshold <= high_threshold <= 1.0:
             raise ValueError("require 0 <= low_threshold <= high_threshold <= 1")
@@ -245,6 +246,7 @@ class ZoneTracker:
         self.matching_threshold = float(matching_threshold)
         self.lost_seconds = float(lost_seconds)
         self.min_hits = int(min_hits)
+        self.max_gap_seconds = max(float(max_gap_seconds), self.lost_seconds)
         self._tracks: list[_Track] = []
         self._last_timestamp: Optional[float] = None
 
@@ -288,13 +290,21 @@ class ZoneTracker:
             elapsed_since_last_frame = timestamp - self._last_timestamp
             if elapsed_since_last_frame < 0.0:
                 raise ValueError("timestamps must be monotonic per zone")
-            if elapsed_since_last_frame > self.lost_seconds:
-                # Prevent Kalman extrapolation across a long stream/pause gap.
-                # Track IDs are not reused; permanent staff IDs can reconnect.
+            if elapsed_since_last_frame > self.max_gap_seconds:
+                # Prevent Kalman extrapolation across a very long gap. Stream
+                # outages are reset by the caller, so a shorter gap only means
+                # that processing is slow and the tracks are still valid.
                 self._tracks.clear()
                 dt = 0.0
             else:
                 dt = elapsed_since_last_frame
+                # Expire stale lost tracks before they can be re-associated.
+                self._tracks = [
+                    track
+                    for track in self._tracks
+                    if track.state != "lost"
+                    or timestamp - track.last_seen <= self.lost_seconds
+                ]
         else:
             dt = 0.0
 

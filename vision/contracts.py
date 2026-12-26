@@ -1,9 +1,9 @@
-"""Data contracts passed between the vision pipeline and its handoff callbacks."""
+"""Data contracts passed between the vision pipeline and its staff-ID handoff."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Hashable, Mapping, Optional, Sequence
+from typing import Callable, Hashable, Literal, Mapping, Optional, Sequence, Union
 
 import numpy as np
 
@@ -53,7 +53,7 @@ class TableRegion:
 
 @dataclass
 class TrackedPerson:
-    """One currently observed person supplied to staff ID and occupancy code."""
+    """One currently observed person supplied to staff-ID processing."""
 
     track_id: TrackId
     bbox: BBoxXYXY
@@ -70,6 +70,8 @@ class TrackedPerson:
 
     previous_staff_id: Optional[StaffId] = None
     staff_id: Optional[StaffId] = None
+    identity_state: str = "unknown"
+    identity_updated_at: Optional[float] = None
     identification_due: bool = False
     last_identified_at: Optional[float] = None
 
@@ -90,54 +92,50 @@ class TrackedPerson:
 class StaffIdentificationRequest:
     """Batched request for permanent individual staff re-identification.
 
-    ``frame`` is the full BGR image (OpenCV ordering), supplied read-only.
-    Every person in ``people`` has an independently clipped BGR ``crop``.
-    ``people`` contains only tracks due for a new or refreshed identification.
-    ``previous_staff_id`` preserves the currently cached permanent ID, if any.
-    ``zone_id`` is a disambiguator; staff IDs should be gallery-wide individual
-    IDs shared across zones, not new IDs invented per camera.
+    ``people`` contains only confirmed tracks due for a new or refreshed
+    identification. Every person has an independently clipped BGR ``crop`` and
+    full-frame xyxy ``bbox``. ``previous_staff_id`` is the track's currently
+    committed permanent ID, if any. ``zone_id`` is also the camera-zone context
+    used for zone-aware gallery matching; staff IDs are gallery-wide individual
+    IDs shared across zones, not IDs invented per camera.
     """
 
     zone_id: Hashable
     timestamp: float
-    frame: np.ndarray
     people: Sequence[TrackedPerson]
-    frame_color: str = "BGR"
 
     @property
     def capture_timestamp(self) -> float:
         return self.timestamp
+
+
+StaffObservationDecision = Literal["match", "no_match", "indeterminate"]
 
 
 @dataclass(frozen=True)
-class TableOccupancyRequest:
-    """Inputs for table occupancy classification/association.
+class StaffObservation:
+    """One staff-ReID observation for one due track.
 
-    ``frame`` is the full read-only BGR frame. Table coordinates are fixed
-    regions in full-frame pixels. People are currently confirmed detections;
-    their boxes are xyxy and their staff IDs have already been resolved.
-    ``tables`` contains *all* tables, including tables with no detected people,
-    so occupancy state can be cleared. The callback may retain history keyed by
-    zone/table/track to implement temporal smoothing.
+    ``match`` means this single observation supports ``staff_id`` under the
+    configured similarity/margin policy; the engine's temporal resolver still
+    decides whether that candidate becomes the committed identity. ``no_match``
+    means the crop was usable but did not produce an acceptable gallery match.
+    ``indeterminate`` means there is insufficient evidence and the observation
+    must not clear or replace a committed identity by itself.
     """
 
-    zone_id: Hashable
-    timestamp: float
-    frame: np.ndarray
-    tables: Sequence[TableRegion]
-    people: Sequence[TrackedPerson]
-    frame_color: str = "BGR"
-
-    @property
-    def capture_timestamp(self) -> float:
-        return self.timestamp
+    track_id: TrackId
+    decision: StaffObservationDecision
+    staff_id: Optional[StaffId] = None
+    similarity: Optional[float] = None
+    runner_up_similarity: Optional[float] = None
+    gallery_revision: Optional[str] = None
 
 
-# track_id -> permanent staff ID, None, or omitted:
-#   str staff ID: confidently identified employee
-#   None: confidently not employee / cannot be classified; clear cached staff
-#   omitted: no update; retain currently cached staff ID
-StaffIdentificationResult = Mapping[TrackId, Optional[StaffId]]
+# Structured observations are the production contract. A mapping is accepted
+# by VisionEngine as a compatibility convenience for simple test/legacy
+# identifiers: string -> match, None -> no_match, omitted -> indeterminate.
+StaffIdentificationResult = Union[
+    Mapping[TrackId, Optional[StaffId]], Sequence[StaffObservation]
+]
 StaffIdentifier = Callable[[StaffIdentificationRequest], StaffIdentificationResult]
-TableOccupancyResult = Mapping[TableId, Sequence[TrackId]]
-TableOccupancyDetector = Callable[[TableOccupancyRequest], TableOccupancyResult]

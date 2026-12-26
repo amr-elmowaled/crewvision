@@ -2,7 +2,9 @@
 
 Camera decoding and GPU inference are separated. Each zone keeps only its
 newest frame; one coordinated producer shares a detector, schedules zones
-fairly, runs per-zone CPU tracking, and performs the two external handoffs.
+fairly, runs per-zone CPU tracking, and resolves permanent staff identity for
+due confirmed tracks. Table occupancy is intentionally downstream in the
+application layer.
 """
 
 from __future__ import annotations
@@ -25,37 +27,33 @@ import cv2
 import numpy as np
 
 if __package__:
-    from .callbacks import detect_table_occupancy as default_table_occupancy
     from .callbacks import identify_staff as default_identify_staff
     from .contracts import (
         Detection,
         StaffIdentifier,
         StaffIdentificationRequest,
-        TableId,
-        TableOccupancyDetector,
-        TableOccupancyRequest,
-        TableRegion,
+        StaffObservation,
         TrackedPerson,
     )
     from .detector import PersonDetector, RFDetrNanoDetector
+    from .identity import IdentitySnapshot, ReIDPolicy, StaffIdentityResolver
+    from .reid import OSNetEmbedder, OSNetStaffIdentifier, StaffGallery
     from .tracker import TrackMatch, ZoneTracker
-    from .vision_objects import Scene, VPerson, VStaff, VTable
+    from .vision_objects import Scene, VPerson, VStaff
 else:
-    from callbacks import detect_table_occupancy as default_table_occupancy
     from callbacks import identify_staff as default_identify_staff
     from contracts import (
         Detection,
         StaffIdentifier,
         StaffIdentificationRequest,
-        TableId,
-        TableOccupancyDetector,
-        TableOccupancyRequest,
-        TableRegion,
+        StaffObservation,
         TrackedPerson,
     )
     from detector import PersonDetector, RFDetrNanoDetector
+    from identity import IdentitySnapshot, ReIDPolicy, StaffIdentityResolver
+    from reid import OSNetEmbedder, OSNetStaffIdentifier, StaffGallery
     from tracker import TrackMatch, ZoneTracker
-    from vision_objects import Scene, VPerson, VStaff, VTable
+    from vision_objects import Scene, VPerson, VStaff
 
 
 LOGGER = logging.getLogger(__name__)
@@ -64,25 +62,17 @@ _SUPPORTED_SCHEMES = ("rtsp://", "rtsps://", "http://", "https://", "rtmp://", "
 
 
 @dataclass
-class _IdentityCache:
-    checked: bool = False
-    staff_id: Optional[str] = None
-    last_identified_at: Optional[float] = None
-    last_seen: Optional[float] = None
-
-
-@dataclass
 class _ZoneState:
     zone_id: Hashable
     stream: str | int
     frame_region: tuple[float, float, float, float]
-    tables: tuple[TableRegion, ...] = ()
     tracker: ZoneTracker = field(init=False)
-    identities: dict[int, _IdentityCache] = field(default_factory=dict)
 
     latest_frame: Optional[np.ndarray] = None
     latest_timestamp: Optional[float] = None
     latest_sequence: int = 0
+    stream_epoch: int = 0  # bumped by capture after a stream outage
+    tracked_epoch: int = 0  # epoch the tracker state belongs to
     processed_sequence: int = 0
     latest_lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -98,6 +88,7 @@ class _PendingFrame:
     frame: np.ndarray
     timestamp: float
     sequence: int
+    epoch: int = 0
 
 
 def _finite_number(value: object, name: str) -> float:
@@ -124,69 +115,6 @@ def _region_xywh(value: object, name: str, *, allow_zero_origin: bool = True) ->
     if x < 0.0 or y < 0.0:
         raise ValueError(f"{name} x and y must be non-negative")
     return numbers
-
-
-def _table_id(value: object, generated: str) -> TableId:
-    if value is None:
-        return generated
-    if isinstance(value, bool) or not isinstance(value, (str, int)):
-        raise ValueError("table_id must be a string or integer")
-    if isinstance(value, str) and not value.strip():
-        return generated
-    return value
-
-
-def _tables_for_zone(zone: Mapping[str, object], zone_id: Hashable) -> tuple[TableRegion, ...]:
-    raw_tables = zone.get("tables") or []
-    if not isinstance(raw_tables, Sequence) or isinstance(raw_tables, (str, bytes)):
-        raise ValueError("tables must be a list")
-    tables: list[TableRegion] = []
-    generated_prefix = str(zone_id)
-
-    for index, raw_table in enumerate(raw_tables, start=1):
-        generated = f"{generated_prefix}-table-{index}"
-        if isinstance(raw_table, Mapping):
-            table_id = _table_id(
-                raw_table.get("table_id", raw_table.get("id")), generated
-            )
-            if raw_table.get("region") is not None:
-                region = raw_table["region"]
-            elif raw_table.get("box") is not None:
-                region = raw_table["box"]
-            elif raw_table.get("bbox_xywh") is not None:
-                region = raw_table["bbox_xywh"]
-            elif raw_table.get("coordinates") is not None:
-                coordinates = raw_table["coordinates"]
-                dimensions = raw_table.get("dimensions")
-                if (
-                    isinstance(coordinates, Sequence)
-                    and isinstance(dimensions, Sequence)
-                    and len(coordinates) == 2
-                    and len(dimensions) == 2
-                ):
-                    region = list(coordinates) + list(dimensions)
-                else:
-                    region = None
-            else:
-                region = None
-            name = f"table {table_id!r}"
-        else:
-            table_id = generated
-            region = raw_table
-            name = f"table {table_id!r}"
-        if region is None:
-            raise ValueError(
-                f"table {table_id!r} requires region [x, y, width, height]"
-            )
-        x, y, width, height = _region_xywh(region, name)
-        tables.append(
-            TableRegion(
-                table_id=table_id,
-                coordinates=(x, y),
-                dimensions=(width, height),
-            )
-        )
-    return tuple(tables)
 
 
 def _read_config(config_path: str | os.PathLike[str]) -> dict[str, object]:
@@ -269,12 +197,6 @@ def _crop_region(frame: np.ndarray, region: Sequence[float]) -> tuple[np.ndarray
     return frame[top:bottom, left:right].copy(), left, top
 
 
-def _readonly_frame(frame: np.ndarray) -> np.ndarray:
-    readonly = frame.copy()
-    readonly.flags.writeable = False
-    return readonly
-
-
 class VisionEngine:
     """Produce one :class:`Scene` per observed frame per independent zone."""
 
@@ -284,8 +206,7 @@ class VisionEngine:
         buffer_limit: int = 500,
         *,
         detector: Optional[PersonDetector] = None,
-        identify_staff: StaffIdentifier = default_identify_staff,
-        detect_table_occupancy: TableOccupancyDetector = default_table_occupancy,
+        identify_staff: Optional[StaffIdentifier] = None,
     ) -> None:
         if isinstance(buffer_limit, bool) or not isinstance(buffer_limit, int):
             raise ValueError("buffer_limit must be an integer")
@@ -303,8 +224,6 @@ class VisionEngine:
         self._scheduled_scene_enqueues = 0
 
         self._config = _read_config(config_path)
-        self._identify_staff = identify_staff
-        self._detect_table_occupancy = detect_table_occupancy
 
         # There is at most 5 FPS per zone. A lower value may be configured;
         # higher values are clamped to the required cap.
@@ -335,12 +254,72 @@ class VisionEngine:
             self._config.get("lost_seconds", 1.5), "lost_seconds"
         )
         self._min_hits = int(self._config.get("min_hits", 2))
-        self._reid_interval_seconds = _finite_number(
+
+        raw_reid = self._config.get("reid", {})
+        if raw_reid is None:
+            raw_reid = {}
+        if not isinstance(raw_reid, Mapping):
+            raise ValueError("reid config must be a JSON object")
+        self._raw_reid_config = dict(raw_reid)
+
+        def reid_float(name: str, default: float) -> float:
+            return _finite_number(
+                self._raw_reid_config.get(name, default), f"reid.{name}"
+            )
+
+        def reid_int(name: str, default: int) -> int:
+            value = self._raw_reid_config.get(name, default)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"reid.{name} must be an integer")
+            return int(value)
+
+        legacy_unknown_interval = _finite_number(
             self._config.get("reid_interval_seconds", 1.0),
             "reid_interval_seconds",
         )
-        if self._reid_interval_seconds < 0.0:
-            raise ValueError("reid_interval_seconds must be non-negative")
+        self._reid_policy = ReIDPolicy(
+            acquisition_interval_seconds=reid_float(
+                "acquisition_interval_seconds", 0.25
+            ),
+            unknown_interval_seconds=reid_float(
+                "unknown_interval_seconds", legacy_unknown_interval
+            ),
+            known_refresh_interval_seconds=reid_float(
+                "known_refresh_interval_seconds", 3.0
+            ),
+            nonstaff_interval_seconds=reid_float(
+                "nonstaff_interval_seconds", 15.0
+            ),
+            indeterminate_retry_seconds=reid_float(
+                "indeterminate_retry_seconds", 0.5
+            ),
+            failure_backoff_seconds=reid_float("failure_backoff_seconds", 2.0),
+            max_backoff_seconds=reid_float("max_backoff_seconds", 10.0),
+            confirm_matches=reid_int("confirm_matches", 2),
+            confirm_window_seconds=reid_float("confirm_window_seconds", 2.0),
+            switch_matches=reid_int("switch_matches", 3),
+            clear_no_matches=reid_int("clear_no_matches", 3),
+            nonstaff_no_matches=reid_int("nonstaff_no_matches", 3),
+            assignment_grace_seconds=reid_float("assignment_grace_seconds", 2.0),
+        )
+        # Retained for compatibility with older configuration/tests. New
+        # scheduling uses the policy above rather than one interval for all
+        # identity states.
+        self._reid_interval_seconds = self._reid_policy.unknown_interval_seconds
+        self._identity_resolver = StaffIdentityResolver(self._reid_policy)
+        self._max_reid_crops_per_frame = reid_int("max_crops_per_frame", 0)
+        if self._max_reid_crops_per_frame < 0:
+            raise ValueError("reid.max_crops_per_frame must be non-negative")
+
+        if identify_staff is not None:
+            self._identify_staff = identify_staff
+            self._reid_enabled = True
+        else:
+            self._reid_enabled = bool(self._raw_reid_config.get("enabled", False))
+            if self._reid_enabled:
+                self._identify_staff = self._build_osnet_identifier()
+            else:
+                self._identify_staff = default_identify_staff
 
         self._zones = self._load_zones()
         self._apply_tracker_configuration()
@@ -371,6 +350,59 @@ class VisionEngine:
         self._track_id_counter = itertools.count(1)
         self._track_id_lock = threading.Lock()
 
+    def _build_osnet_identifier(self) -> OSNetStaffIdentifier:
+        raw = self._raw_reid_config
+
+        def reid_float(name: str, default: float) -> float:
+            return _finite_number(raw.get(name, default), f"reid.{name}")
+
+        batch_size = raw.get("batch_size", 16)
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int):
+            raise ValueError("reid.batch_size must be an integer")
+
+        model_name = str(raw.get("model_name", "osnet_x1_0"))
+        model_path_value = raw.get("model_path")
+        model_path = str(model_path_value) if model_path_value else None
+        embedder = OSNetEmbedder(
+            model_name=model_name,
+            model_path=model_path,
+            device=str(raw.get("device", self._config.get("device", "cuda"))),
+            batch_size=batch_size,
+        )
+
+        gallery_path_value = raw.get("gallery_path")
+        if gallery_path_value:
+            gallery = StaffGallery.from_json(str(gallery_path_value))
+        else:
+            gallery = StaffGallery.empty(
+                model_id=embedder.model_name,
+                preprocessing_version=embedder.preprocessing_version,
+            )
+
+        identifier = OSNetStaffIdentifier(
+            embedder,
+            gallery,
+            model_id=str(raw.get("model_id", model_name)),
+            preprocessing_version=str(
+                raw.get(
+                    "preprocessing_version", embedder.preprocessing_version
+                )
+            ),
+            match_threshold=reid_float("match_threshold", 0.50),
+            margin_threshold=reid_float("margin_threshold", 0.05),
+            global_fallback_penalty=reid_float(
+                "global_fallback_penalty", 0.03
+            ),
+            min_crop_height=int(raw.get("min_crop_height", 64)),
+            min_crop_width=int(raw.get("min_crop_width", 28)),
+            min_detection_confidence=reid_float(
+                "min_detection_confidence", 0.35
+            ),
+        )
+        # Fail fast on an enabled but incompatible/missing model artifact.
+        embedder.warmup()
+        return identifier
+
     def _load_zones(self) -> list[_ZoneState]:
         raw_zones = self._config.get("zones", [])
         if not isinstance(raw_zones, Sequence) or isinstance(raw_zones, (str, bytes)):
@@ -398,7 +430,6 @@ class VisionEngine:
                     zone_id=zone_id,
                     stream=_stream_url(raw_zone, self._config),
                     frame_region=frame_region,
-                    tables=_tables_for_zone(raw_zone, zone_id),
                 )
             )
         return zones
@@ -424,8 +455,11 @@ class VisionEngine:
     def _reset_tracking(self) -> None:
         for zone in self._zones:
             zone.tracker.reset()
-            zone.identities.clear()
             zone.next_due = time.monotonic()
+        # Track identity state is ephemeral. The OSNet model/gallery injected
+        # into the engine deliberately survives pause/resume and reconnects
+        # replacement tracks through the permanent staff_id values.
+        self._identity_resolver.reset()
 
     def _clear_pending_frames(self) -> None:
         for zone in self._zones:
@@ -478,6 +512,30 @@ class VisionEngine:
             if scene is _SHUTDOWN_SENTINEL:
                 break
             yield scene
+
+    def reload_staff_gallery(self, gallery_path: str | os.PathLike[str]):
+        """Atomically publish a new gallery and refresh affected identities.
+
+        The injected/configured identifier must expose ``reload_gallery``;
+        the production ``OSNetStaffIdentifier`` does. Removed employees are
+        cleared from committed track identities immediately, and settled
+        non-staff tracks are requeued so newly enrolled templates can match.
+        """
+
+        reload_gallery = getattr(self._identify_staff, "reload_gallery", None)
+        if not callable(reload_gallery):
+            raise RuntimeError(
+                "the configured staff identifier does not support gallery reload"
+            )
+        current_gallery = getattr(self._identify_staff, "gallery", None)
+        old_staff_ids = set(getattr(current_gallery, "staff_ids", ()) or ())
+        gallery = reload_gallery(gallery_path)
+        new_staff_ids = set(getattr(gallery, "staff_ids", ()) or ())
+        timestamp = time.time()
+        for staff_id in sorted(old_staff_ids - new_staff_ids):
+            self._identity_resolver.invalidate_staff_id(staff_id, timestamp)
+        self._identity_resolver.requeue_nonstaff(timestamp)
+        return gallery
 
     def pause_streaming(self) -> None:
         """Stop new inference/scene production and release paused cameras."""
@@ -613,13 +671,23 @@ class VisionEngine:
                 reconnect_delay = 1.0
                 owned_frame = frame.copy()
                 captured_at = time.time()
-                with zone.latest_lock:
-                    zone.latest_sequence += 1
-                    zone.latest_frame = owned_frame
-                    zone.latest_timestamp = captured_at
+                self._publish_frame(zone, owned_frame, captured_at)
         finally:
             if capture is not None:
                 capture.release()
+
+    def _publish_frame(
+        self, zone: _ZoneState, frame: np.ndarray, captured_at: float
+    ) -> None:
+        """Store the newest frame and note any outage in the stream itself."""
+
+        with zone.latest_lock:
+            previous = zone.latest_timestamp
+            if previous is not None and captured_at - previous > self._lost_seconds:
+                zone.stream_epoch += 1
+            zone.latest_sequence += 1
+            zone.latest_frame = frame
+            zone.latest_timestamp = captured_at
 
     @staticmethod
     def _open_capture(stream: str | int) -> Optional[cv2.VideoCapture]:
@@ -660,7 +728,10 @@ class VisionEngine:
             # this immutable-in-practice frame while holding no lock.
             frame = zone.latest_frame
             captured_at = zone.latest_timestamp
-        return _PendingFrame(frame=frame, timestamp=captured_at, sequence=sequence)
+            epoch = zone.stream_epoch
+        return _PendingFrame(
+            frame=frame, timestamp=captured_at, sequence=sequence, epoch=epoch
+        )
 
     def _producer_loop(self) -> None:
         try:
@@ -733,67 +804,103 @@ class VisionEngine:
                 continue
             detections.append(Detection(bbox=full_box, confidence=confidence))
 
+        if pending.epoch != zone.tracked_epoch:
+            zone.tracker.reset()
+            zone.tracked_epoch = pending.epoch
         matches: list[TrackMatch] = zone.tracker.update(detections, timestamp)
-        people = self._build_tracked_people(zone, full_frame, matches, timestamp)
-        identity_caches = zone.identities
+        people = self._build_tracked_people(
+            zone, frame_width, frame_height, matches, timestamp
+        )
         for person in people:
-            cache = identity_caches.setdefault(person.track_id, _IdentityCache())
-            cache.last_seen = timestamp
-            person.previous_staff_id = cache.staff_id
-            person.staff_id = cache.staff_id
-            person.last_identified_at = cache.last_identified_at
-            person.identification_due = self._identification_due(cache, timestamp)
+            snapshot = self._identity_resolver.touch(
+                zone.zone_id, person.track_id, timestamp
+            )
+            person.previous_staff_id = snapshot.previous_staff_id
+            self._apply_identity_snapshot(person, snapshot)
+            person.identification_due = bool(
+                self._reid_enabled
+                and self._identity_resolver.is_due(
+                    zone.zone_id, person.track_id, timestamp
+                )
+            )
 
-        readonly_frame = _readonly_frame(full_frame)
-        people_to_identify = [person for person in people if person.identification_due]
-        if people_to_identify:
+        due_people = [person for person in people if person.identification_due]
+        if due_people:
+            def priority(person: TrackedPerson) -> tuple[int, float, int]:
+                if person.identity_state == "unknown":
+                    rank = 0
+                elif person.identity_state == "staff":
+                    rank = 1
+                else:
+                    rank = 2
+                return rank, float(person.first_seen), int(person.track_id)
+
+            selected_people = sorted(due_people, key=priority)
+            if self._max_reid_crops_per_frame > 0:
+                selected_people = selected_people[: self._max_reid_crops_per_frame]
+
+            # Crops are materialized only for tracks actually submitted to
+            # ReID. Non-due tracks retain their resolver-committed identity.
+            for person in selected_people:
+                person.crop = _crop_xyxy(full_frame, person.bbox)
+                person.crop_color = "BGR"
+                person.bbox_format = "xyxy"
+                if person.crop is not None:
+                    person.crop.flags.writeable = False
+
             request = StaffIdentificationRequest(
                 zone_id=zone.zone_id,
                 timestamp=timestamp,
-                frame=readonly_frame,
-                people=people_to_identify,
+                people=selected_people,
             )
-            results = self._identify_staff(request) or {}
-            for person in people_to_identify:
-                cache = identity_caches[person.track_id]
-                cache.checked = True
-                cache.last_identified_at = timestamp
-                if person.track_id in results:
-                    resolved_staff_id = results[person.track_id]
-                    if resolved_staff_id is None:
-                        cache.staff_id = None
-                    elif isinstance(resolved_staff_id, str) and resolved_staff_id.strip():
-                        cache.staff_id = resolved_staff_id.strip()
-                    else:
-                        raise ValueError(
-                            f"identify_staff returned invalid staff_id for track {person.track_id}"
-                        )
-                person.staff_id = cache.staff_id
+            try:
+                raw_results = self._identify_staff(request)
+            except Exception:
+                # ReID is best-effort identity evidence, not a prerequisite
+                # for a valid person scene. Retain committed identities and
+                # retry selected tracks with resolver backoff.
+                LOGGER.exception(
+                    "Staff identification failed for zone %r; retaining cached identities",
+                    zone.zone_id,
+                )
+                for person in selected_people:
+                    self._identity_resolver.record_failure(
+                        zone.zone_id, person.track_id, timestamp
+                    )
+            else:
+                observations = self._coerce_staff_observations(
+                    raw_results, selected_people
+                )
+                self._identity_resolver.apply_observations(
+                    zone.zone_id,
+                    timestamp,
+                    observations,
+                    [person.track_id for person in selected_people],
+                )
+
+            for person in selected_people:
                 person.identification_due = False
 
         for person in people:
-            cache = identity_caches[person.track_id]
-            person.staff_id = cache.staff_id
+            snapshot = self._identity_resolver.snapshot(
+                zone.zone_id, person.track_id
+            )
+            self._apply_identity_snapshot(person, snapshot)
 
-        occupancy_request = TableOccupancyRequest(
-            zone_id=zone.zone_id,
-            timestamp=timestamp,
-            frame=readonly_frame,
-            tables=zone.tables,
-            people=people,
-        )
-        occupancy_results = self._detect_table_occupancy(occupancy_request) or {}
-
-        scene_objects: list[VPerson | VTable] = []
+        scene_objects: list[VPerson] = []
         for person in people:
-            coordinates, dimensions = _vision_geometry(person.bbox, frame_width, frame_height)
-            if person.staff_id is not None:
+            coordinates, dimensions = _vision_geometry(
+                person.bbox, frame_width, frame_height
+            )
+            if person.staff_id is not None and person.identity_state == "staff":
                 scene_objects.append(
                     VStaff(
                         coordinates=coordinates,
                         dimensions=dimensions,
                         track_id=person.track_id,
                         staff_id=person.staff_id,
+                        identity_updated_at=person.identity_updated_at,
+                        confidence=person.confidence,
                     )
                 )
             else:
@@ -802,49 +909,152 @@ class VisionEngine:
                         coordinates=coordinates,
                         dimensions=dimensions,
                         track_id=person.track_id,
+                        identity_state=person.identity_state,
+                        identity_updated_at=person.identity_updated_at,
+                        confidence=person.confidence,
                     )
                 )
 
-        valid_track_ids = {person.track_id for person in people}
-        for table in zone.tables:
-            returned_occupants = occupancy_results.get(table.table_id, []) or []
-            occupants = _valid_occupants(returned_occupants, valid_track_ids)
-            scene_objects.append(
-                VTable(
-                    coordinates=list(table.coordinates),
-                    dimensions=list(table.dimensions),
-                    table_id=table.table_id,
-                    occupants=occupants,
-                )
-            )
+        self._prune_identity_state(zone, timestamp)
+        return Scene(
+            zone_id=zone.zone_id,
+            timestamp=timestamp,
+            detected_objects=scene_objects,
+        )
 
-        self._prune_identity_cache(zone, timestamp)
-        return Scene(zone_id=zone.zone_id, timestamp=timestamp, detected_objects=scene_objects)
+    @staticmethod
+    def _apply_identity_snapshot(
+        person: TrackedPerson, snapshot: IdentitySnapshot
+    ) -> None:
+        person.staff_id = snapshot.staff_id
+        person.identity_state = snapshot.identity_state
+        person.identity_updated_at = snapshot.last_decision_at
+        person.last_identified_at = snapshot.last_decision_at
 
-    def _identification_due(self, cache: _IdentityCache, timestamp: float) -> bool:
-        if not cache.checked or cache.last_identified_at is None:
-            return True
-        if self._reid_interval_seconds == 0.0:
-            return True
-        return timestamp - cache.last_identified_at >= self._reid_interval_seconds
+    @staticmethod
+    def _coerce_staff_observations(
+        raw_results: object, requested_people: Sequence[TrackedPerson]
+    ) -> list[StaffObservation]:
+        """Normalize identifier results without failing the whole scene."""
+
+        requested_ids = {int(person.track_id) for person in requested_people}
+
+        if raw_results is None:
+            return [
+                StaffObservation(track_id=track_id, decision="indeterminate")
+                for track_id in requested_ids
+            ]
+
+        if isinstance(raw_results, Mapping):
+            observations: list[StaffObservation] = []
+            for person in requested_people:
+                track_id = int(person.track_id)
+                if track_id not in raw_results:
+                    observations.append(
+                        StaffObservation(track_id=track_id, decision="indeterminate")
+                    )
+                    continue
+                value = raw_results[track_id]
+                if value is None:
+                    observations.append(
+                        StaffObservation(track_id=track_id, decision="no_match")
+                    )
+                elif isinstance(value, str) and value.strip():
+                    observations.append(
+                        StaffObservation(
+                            track_id=track_id,
+                            decision="match",
+                            staff_id=value.strip(),
+                        )
+                    )
+                else:
+                    LOGGER.warning(
+                        "Ignoring invalid staff identifier result for track %r: %r",
+                        track_id,
+                        value,
+                    )
+                    observations.append(
+                        StaffObservation(track_id=track_id, decision="indeterminate")
+                    )
+            return observations
+
+        if isinstance(raw_results, Sequence) and not isinstance(
+            raw_results, (str, bytes)
+        ):
+            observations = []
+            for item in raw_results:
+                if not isinstance(item, StaffObservation):
+                    LOGGER.warning("Ignoring non-StaffObservation ReID result: %r", item)
+                    continue
+                track_id = int(item.track_id)
+                if track_id not in requested_ids:
+                    continue
+                if item.decision == "match":
+                    if isinstance(item.staff_id, str) and item.staff_id.strip():
+                        observations.append(
+                            StaffObservation(
+                                track_id=track_id,
+                                decision="match",
+                                staff_id=item.staff_id.strip(),
+                                similarity=item.similarity,
+                                runner_up_similarity=item.runner_up_similarity,
+                                gallery_revision=item.gallery_revision,
+                            )
+                        )
+                    else:
+                        LOGGER.warning(
+                            "Ignoring match observation without staff_id for track %r",
+                            track_id,
+                        )
+                        observations.append(
+                            StaffObservation(track_id=track_id, decision="indeterminate")
+                        )
+                elif item.decision in {"no_match", "indeterminate"}:
+                    observations.append(
+                        StaffObservation(
+                            track_id=track_id,
+                            decision=item.decision,
+                            similarity=item.similarity,
+                            runner_up_similarity=item.runner_up_similarity,
+                            gallery_revision=item.gallery_revision,
+                        )
+                    )
+                else:
+                    LOGGER.warning(
+                        "Ignoring ReID observation with invalid decision %r",
+                        item.decision,
+                    )
+                    observations.append(
+                        StaffObservation(track_id=track_id, decision="indeterminate")
+                    )
+            return observations
+
+        LOGGER.warning("Ignoring invalid staff identifier result type: %r", type(raw_results))
+        return [
+            StaffObservation(track_id=track_id, decision="indeterminate")
+            for track_id in requested_ids
+        ]
 
     def _build_tracked_people(
         self,
         zone: _ZoneState,
-        frame: np.ndarray,
+        frame_width: int,
+        frame_height: int,
         matches: Sequence[TrackMatch],
         timestamp: float,
     ) -> list[TrackedPerson]:
+        del zone, timestamp
         people: list[TrackedPerson] = []
         for match in matches:
-            frame_height, frame_width = frame.shape[:2]
             bbox = _clip_box(match.bbox, frame_width, frame_height)
             people.append(
                 TrackedPerson(
                     track_id=match.track_id,
                     bbox=bbox,
                     confidence=match.confidence,
-                    crop=_crop_xyxy(frame, bbox),
+                    # Crops are intentionally materialized later, only for
+                    # tracks selected by the ReID scheduler for this frame.
+                    crop=None,
                     first_seen=match.first_seen,
                     last_seen=match.last_seen,
                     hit_count=match.hit_count,
@@ -852,18 +1062,20 @@ class VisionEngine:
                     track_length=match.hit_count,
                     previous_staff_id=None,
                     staff_id=None,
+                    identity_state="unknown",
+                    identity_updated_at=None,
                 )
             )
         return people
 
-    def _prune_identity_cache(self, zone: _ZoneState, timestamp: float) -> None:
-        active = {track_id for track_id in zone.tracker.known_track_ids}
+    def _prune_identity_state(self, zone: _ZoneState, timestamp: float) -> None:
         retention = self._lost_seconds + self.frame_interval
-        for track_id, cache in list(zone.identities.items()):
-            if track_id in active:
-                continue
-            if cache.last_seen is not None and timestamp - cache.last_seen > retention:
-                del zone.identities[track_id]
+        self._identity_resolver.prune(
+            zone.zone_id,
+            zone.tracker.known_track_ids,
+            timestamp,
+            retention,
+        )
 
     def close(self) -> None:
         with self._lifecycle_lock:
@@ -890,29 +1102,6 @@ class VisionEngine:
 
     def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
         self.close()
-
-
-def _valid_occupants(returned: object, valid_track_ids: set[int]) -> tuple[int, ...]:
-    if isinstance(returned, (str, bytes)):
-        raise ValueError("occupant collections must contain track IDs, not strings")
-    if not isinstance(returned, Sequence):
-        raise ValueError("occupant collections must be sequences of track IDs")
-    occupants: list[int] = []
-    seen: set[int] = set()
-    for track_id in returned:
-        if isinstance(track_id, bool) or not isinstance(track_id, int):
-            raise ValueError(f"invalid occupant track ID {track_id!r}")
-        if track_id not in valid_track_ids or track_id in seen:
-            # Unknown/stale track IDs are ignored rather than emitted into an
-            # inconsistent Scene. Table-specific strictness remains available
-            # to the occupancy implementation. Duplicate IDs are harmless.
-            if track_id in seen:
-                continue
-            LOGGER.warning("Ignoring unknown occupant track ID %r", track_id)
-            continue
-        occupants.append(track_id)
-        seen.add(track_id)
-    return tuple(occupants)
 
 
 def _vision_geometry(

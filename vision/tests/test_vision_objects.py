@@ -17,6 +17,9 @@ def test_scene_filters_people_including_staff_and_tables():
     assert scene.get_persons() == [customer, staff]
     assert scene.get_tables() == [table]
     assert scene.get_persons()[0].get_track_id() == 1
+    assert scene.get_persons()[0].get_identity_state() == "unknown"
+    assert staff.get_identity_state() == "staff"
+    assert staff.get_staff_id() == "employee-2"
     assert table.is_occupied()
     assert table.get_occupants() == (1,)
     assert scene.get_timestamp() == 123.0

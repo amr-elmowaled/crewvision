@@ -2,9 +2,10 @@
 
 Run this in the supplied Colab notebook runtime after its dataset installation
 snippet. It evaluates person detection against ``people`` + ``waiter`` labels,
-uses table labels as static configured regions, and exercises real engine scene
-construction and callback payloads. It does not claim OSNet or occupancy
-accuracy: neither identity labels nor occupied/empty labels exist in this set.
+uses table labels only as application-side static regions, and exercises real
+engine scene construction and due-crop payloads. It does not claim OSNet or
+occupancy accuracy: neither identity labels nor occupied/empty labels exist
+in this set.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ VISION_DIR = Path(__file__).resolve().parents[1]
 if str(VISION_DIR) not in sys.path:
     sys.path.insert(0, str(VISION_DIR))
 
-from contracts import Detection, TableRegion  # noqa: E402
+from contracts import Detection  # noqa: E402
 from detector import RFDetrNanoDetector  # noqa: E402
 from engine import VisionEngine, _PendingFrame  # noqa: E402
 
@@ -202,29 +203,20 @@ def run(args):
     def identify_staff(request):
         callback_counts["staff_requests"] += 1
         callback_counts["staff_people"] += len(request.people)
-        return {}
-
-    def detect_table_occupancy(request):
-        callback_counts["table_requests"] += 1
-        callback_counts["table_regions"] += len(request.tables)
         try:
-            assert request.frame_color == "BGR"
-            assert not request.frame.flags.writeable
-            assert len(request.tables) == len(zone.tables)
             for person in request.people:
                 assert person.crop is not None and person.crop.size > 0
+                assert not person.crop.flags.writeable
                 assert person.crop_color == "BGR"
                 assert person.bbox_format == "xyxy"
         except AssertionError as exc:
             payload_errors.append(str(exc))
-        # Occupancy is delegated and this dataset has no occupied/empty label.
         return {}
 
     engine = VisionEngine(
         config_path,
         detector=recording_detector,
         identify_staff=identify_staff,
-        detect_table_occupancy=detect_table_occupancy,
     )
     zone = engine._zones[0]
     totals = defaultdict(int)
@@ -250,18 +242,12 @@ def run(args):
             label_path = image_path.parent.parent / "labels" / f"{image_path.stem}.txt"
             people_gt, table_boxes = yolo_boxes(label_path, width, height, names)
             zone.frame_region = (0.0, 0.0, float(width), float(height))
-            zone.tables = tuple(
-                TableRegion(
-                    table_id=f"table-{table_index + 1}",
-                    coordinates=(box[0], box[1]),
-                    dimensions=(box[2] - box[0], box[3] - box[1]),
-                )
-                for table_index, box in enumerate(table_boxes)
-            )
+            # Table boxes remain application/test-harness geometry. The
+            # production VisionEngine no longer receives or emits them.
             # Images in this detection dataset are independent examples, not a
             # temporal sequence. Do not associate unrelated images as tracks.
             zone.tracker.reset()
-            zone.identities.clear()
+            engine._identity_resolver.reset()
             start = time.perf_counter()
             try:
                 scene = engine._process_zone(
@@ -282,9 +268,7 @@ def run(args):
             evaluate_image(predictions, people_gt, totals, by_class)
             totals["images"] += 1
             totals["scene_people"] += len(scene.get_persons())
-            totals["scene_tables"] += len(scene.get_tables())
-            if len(scene.get_tables()) != len(table_boxes):
-                payload_errors.append(f"Table count mismatch: {image_path.name}")
+            totals["application_table_regions"] += len(table_boxes)
             if len(samples) < 5:
                 samples.append(
                     {
@@ -292,7 +276,7 @@ def run(args):
                         "people_ground_truth": len(people_gt),
                         "people_predictions": len(predictions),
                         "scene_people": len(scene.get_persons()),
-                        "tables": len(scene.get_tables()),
+                        "application_table_regions": len(table_boxes),
                         "track_ids": [p.get_track_id() for p in scene.get_persons()],
                     }
                 )
@@ -324,7 +308,7 @@ def run(args):
             for name, values in sorted(by_class.items())
         },
         "scene_people": totals["scene_people"],
-        "scene_tables": totals["scene_tables"],
+        "application_table_regions": totals["application_table_regions"],
         "callbacks": dict(callback_counts),
         "payload_errors": payload_errors,
         "errors": errors,
@@ -341,7 +325,8 @@ def run(args):
         "scope_note": (
             "Person detection and scene/callback integration only. No OSNet identity "
             "accuracy or occupied/empty accuracy is claimed. Table annotations supply "
-            "static regions; occupancy is delegated. Independent images are reset, not "
+            "application-side static regions only; VisionEngine scenes are person-only. "
+            "Independent images are reset, not "
             "presented as a temporal tracking benchmark. Offline timings are not "
             "deployment-GPU throughput."
         ),
